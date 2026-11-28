@@ -3,7 +3,7 @@
 set -eu
 
 node -e "const fs=require('fs'),d='htdocs/luci-static/resources/view/oxidns'; for (const f of fs.readdirSync(d).filter(x=>x.endsWith('.js')).map(x=>d+'/'+x).concat(fs.readdirSync(d+'/parts').filter(x=>x.endsWith('.js')).map(x=>d+'/parts/'+x))) new Function(fs.readFileSync(f,'utf8'));"
-node -e "for (const f of ['root/usr/share/luci/menu.d/luci-app-oxidns.json','root/usr/share/rpcd/acl.d/luci-app-oxidns.json','root/usr/share/oxidns/targets.json']) JSON.parse(require('fs').readFileSync(f,'utf8'));"
+node -e "for (const f of ['root/usr/share/luci/menu.d/luci-app-oxidns.json','root/usr/share/rpcd/acl.d/luci-app-oxidns.json','root/usr/share/oxidns/targets.json','root/usr/share/oxidns/runtime-pins.json']) JSON.parse(require('fs').readFileSync(f,'utf8'));"
 node <<'NODE'
 const fs = require('fs');
 
@@ -119,8 +119,14 @@ test -s root/usr/libexec/oxidns-auth
 sh -n root/usr/libexec/oxidns-auth
 grep -q 'load_api_credentials' root/etc/init.d/oxidns
 grep -q 'load_api_credentials' root/usr/libexec/rpcd/luci.oxidns
-grep -q 'procd_set_param env OXIDNS_API_USER=' root/etc/init.d/oxidns
-grep -q 'procd_set_param env OXIDNS_API_PASS=' root/etc/init.d/oxidns
+# procd_set_param REPLACES the whole env table on each call, so the two
+# credentials must arrive in a single call. Two calls shipped once and made the
+# core start with OXIDNS_API_PASS only (empty OXIDNS_API_USER), which broke the
+# API for the LuCI page.
+test "$(grep -c 'procd_set_param env' root/etc/init.d/oxidns)" = 1
+grep -q 'procd_set_param env "\$@"' root/etc/init.d/oxidns
+grep -q 'OXIDNS_API_USER=\$API_USER' root/etc/init.d/oxidns
+grep -q 'OXIDNS_API_PASS=\$API_PASS' root/etc/init.d/oxidns
 grep -q 'export OXIDNS_API_USER' root/usr/libexec/rpcd/luci.oxidns
 grep -q 'export OXIDNS_API_PASS' root/usr/libexec/rpcd/luci.oxidns
 grep -q 'uci -q delete "$UCI_PACKAGE.$UCI_SECTION.api_pass"' root/usr/libexec/rpcd/luci.oxidns
@@ -137,6 +143,112 @@ if grep -q 'credentials_set.*api_pass' root/usr/libexec/rpcd/luci.oxidns; then
 	echo "credentials_set must never write the password back into UCI" >&2
 	exit 1
 fi
+# Random credential generation must survive a minimal firmware without
+# openssl or coreutils base64. Keep the openssl/base64/od fallback chain
+# intact: on stock OpenWrt only the od + tr + cut branch is available.
+CRED_FN="$(awk '/^credentials_random_secret\(\) \{/{f=1} f{print} f&&/^\}/{exit}' \
+	root/usr/libexec/rpcd/luci.oxidns)"
+for CRED_STEP in 'openssl rand -base64' 'command -v base64' 'od -An -N24 -tx1 /dev/urandom'; do
+	printf '%s\n' "$CRED_FN" | grep -qF "$CRED_STEP" || {
+		echo "credentials_random_secret lost fallback step: $CRED_STEP" >&2
+		exit 1
+	}
+done
+# String presence is not enough: an `if/elif/else` chain keeps all three
+# strings yet returns empty when the first tool exists but fails. Exercise the
+# real function in two hostile PATHs and require a non-empty secret each time.
+CRED_TMP="$(mktemp -d)"
+# Case 1: openssl is present but `rand -base64` fails -> must fall through.
+mkdir -p "$CRED_TMP/broken"
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$CRED_TMP/broken/openssl"
+chmod 755 "$CRED_TMP/broken/openssl"
+CRED_OUT="$(PATH="$CRED_TMP/broken:$PATH" /bin/sh -c "$CRED_FN
+credentials_random_secret")" || CRED_OUT=''
+[ "${#CRED_OUT}" -ge 8 ] || {
+	echo "credentials_random_secret returned empty when openssl rand fails" >&2
+	rm -rf "$CRED_TMP"
+	exit 1
+}
+# Case 2: minimal firmware -- only od/tr/cut, no openssl or base64.
+mkdir -p "$CRED_TMP/minimal"
+for CRED_TOOL in od tr cut; do
+	CRED_ABS="$(command -v "$CRED_TOOL" 2>/dev/null || true)"
+	[ -n "$CRED_ABS" ] && ln -s "$CRED_ABS" "$CRED_TMP/minimal/$CRED_TOOL"
+done
+CRED_OUT="$(PATH="$CRED_TMP/minimal" /bin/sh -c "$CRED_FN
+credentials_random_secret")" || CRED_OUT=''
+[ "${#CRED_OUT}" -ge 8 ] || {
+	echo "credentials_random_secret returned empty in a minimal od-only environment" >&2
+	rm -rf "$CRED_TMP"
+	exit 1
+}
+rm -rf "$CRED_TMP"
+# [credential file mode] Stock OpenWrt busybox has no stat applet at all, so a
+# stat-only mode check returns empty -> file_safe:false -> generate/reveal fail.
+# The package depends on coreutils-stat so a real stat is present on a normal
+# build; auth_file_mode ALSO keeps an `ls -ld` fallback for stripped images and
+# must still fail closed on loose modes.
+grep -q '+coreutils-stat' Makefile || {
+	echo "LUCI_DEPENDS must include +coreutils-stat for the credential mode check" >&2
+	exit 1
+}
+AUTH_MODE_FN="$(awk '/^auth_file_mode\(\) \{/{f=1} f{print} f&&/^\}/{exit}' \
+	root/usr/libexec/oxidns-auth)"
+MODE_TMP="$(mktemp -d)"
+mkdir -p "$MODE_TMP/bin"
+# A stat that exists but fails forces the ls -ld fallback (same branch as a
+# missing stat applet), while letting ls/grep come from the normal PATH.
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$MODE_TMP/bin/stat"
+chmod 755 "$MODE_TMP/bin/stat"
+printf 'credential\n' > "$MODE_TMP/auth.env"
+chmod 600 "$MODE_TMP/auth.env"
+MODE_OUT="$(PATH="$MODE_TMP/bin:$PATH" /bin/sh -c "$AUTH_MODE_FN
+auth_file_mode \"$MODE_TMP/auth.env\"")" || MODE_OUT=''
+[ "$MODE_OUT" = '600' ] || {
+	echo "auth_file_mode returned '$MODE_OUT' (expected 600) with no stat applet" >&2
+	rm -rf "$MODE_TMP"
+	exit 1
+}
+chmod 644 "$MODE_TMP/auth.env"
+MODE_OUT="$(PATH="$MODE_TMP/bin:$PATH" /bin/sh -c "$AUTH_MODE_FN
+auth_file_mode \"$MODE_TMP/auth.env\"")" || MODE_OUT=''
+[ -z "$MODE_OUT" ] || {
+	echo "auth_file_mode accepted a world-readable file without stat" >&2
+	rm -rf "$MODE_TMP"
+	exit 1
+}
+rm -rf "$MODE_TMP"
+# [var symlink] OpenWrt mounts /var -> /tmp, so readlink -f rewrites the
+# canonical /var/lib/oxidns into /tmp/lib/oxidns. resolved_path must fold that
+# back or settings/config saves fail with invalid_working_dir / invalid_config_path.
+RESOLVED_FN="$(awk '/^resolved_path\(\) \{/{f=1} f{print} f&&/^\}/{exit}' \
+	root/usr/libexec/rpcd/luci.oxidns)"
+PARENT_FN="$(awk '/^path_has_parent_ref\(\) \{/{f=1} f{print} f&&/^\}/{exit}' \
+	root/usr/libexec/rpcd/luci.oxidns)"
+printf '%s\n' "$RESOLVED_FN" | grep -qF '/tmp/lib/oxidns' || {
+	echo "resolved_path lost the /var -> /tmp symlink fold" >&2
+	exit 1
+}
+FOLD_TMP="$(mktemp -d)"
+mkdir -p "$FOLD_TMP/bin"
+# A readlink stub that reports the physical /tmp path; real grep etc. stay on
+# the normal PATH. resolved_path must fold /tmp/lib/oxidns back to /var.
+printf '%s\n' '#!/bin/sh' '[ "$1" = "-f" ] || exit 1' \
+	'case "$2" in' \
+	'  /var/lib/oxidns) printf "/tmp/lib/oxidns\\n" ;;' \
+	'  /var/lib/oxidns/*) printf "/tmp/lib/oxidns/%s\\n" "${2#/var/lib/oxidns/}" ;;' \
+	'  *) printf "%s\\n" "$2" ;;' \
+	'esac' > "$FOLD_TMP/bin/readlink"
+chmod 755 "$FOLD_TMP/bin/readlink"
+FOLD_OUT="$(PATH="$FOLD_TMP/bin:$PATH" /bin/sh -c "$PARENT_FN
+$RESOLVED_FN
+resolved_path /var/lib/oxidns/config.yaml")" || FOLD_OUT=''
+[ "$FOLD_OUT" = '/var/lib/oxidns/config.yaml' ] || {
+	echo "resolved_path returned '$FOLD_OUT' for /var/lib/oxidns/config.yaml" >&2
+	rm -rf "$FOLD_TMP"
+	exit 1
+}
+rm -rf "$FOLD_TMP"
 # [prewarm] Keep the LuCI panel, ACL endpoint, helper script and default list
 # wired together. The panel is now the third tab of the Configuration view.
 grep -q 'parts.prewarm' htdocs/luci-static/resources/view/oxidns/config.js
@@ -183,6 +295,48 @@ if grep -q 'xargs .*-P' root/usr/libexec/oxidns-prewarm; then
 	exit 1
 fi
 grep -q 'wait' root/usr/libexec/oxidns-prewarm
+# Prewarming issues queries with `dig` only. BusyBox nslookup's custom-port
+# flag differs across builds (-port/-p/unsupported) and once sent queries to
+# port 53, so it must not come back. bind-dig must be a hard package dependency
+# for a standalone install to have the required binary.
+grep -q 'dig +time=' root/usr/libexec/oxidns-prewarm
+if grep -q 'nslookup' root/usr/libexec/oxidns-prewarm; then
+	echo "prewarmer must use dig (bind-dig), not nslookup" >&2
+	exit 1
+fi
+grep -q '+bind-dig' Makefile
+if grep -q 'nslookup' root/usr/libexec/rpcd/luci.oxidns; then
+	echo "rpcd prewarm_run must not accept nslookup as a query tool" >&2
+	exit 1
+fi
+grep -q 'require_commands mktemp awk sort wc find logger dig' root/usr/libexec/rpcd/luci.oxidns
+# [regression guards] Three defects that only showed up on a real device.
+# 1) version_sort() compared in the wrong direction, so `version_sort | tail -n 1`
+#    picked the OLDEST rules tag whenever `sort -V` was unavailable (busybox).
+if ! awk '/^version_sort\(\) \{/{f=1} f{print} f&&/^}/{exit}' \
+	root/usr/libexec/rpcd/luci.oxidns | grep -Fq 'version_less(key, lines[j])'; then
+	echo "version_sort() must sort ascending: callers take tail -n 1" >&2
+	exit 1
+fi
+# 2) load_prewarm_settings()/emit_prewarm_save() only accepted the literals
+#    127.0.0.1 and 192.168.1.1, so on any other LAN subnet the "LAN address"
+#    choice pointed at nothing. The address must be detected, not assumed.
+if grep -hE '192\.168\.1\.1' \
+	root/usr/libexec/rpcd/luci.oxidns \
+	root/usr/libexec/oxidns-prewarm \
+	htdocs/luci-static/resources/view/oxidns/parts/prewarm.js \
+	| grep -vE '^[[:space:]]*(#|//|\*)' | grep -q .; then
+	echo "prewarm must not hardcode a LAN address; detect it (lan_ipv4_address)" >&2
+	exit 1
+fi
+# 3) stat is a hard dependency (coreutils-stat), but a stripped image must not
+#    turn every mtime into a bogus value: config_save's conflict detection and
+#    every cache-age check depend on it.
+if ! awk '/^stat_mtime\(\) \{/{f=1} f{print} f&&/^}/{exit}' \
+	root/usr/libexec/rpcd/luci.oxidns | grep -q 'date -r'; then
+	echo "stat_mtime() must keep a non-stat fallback" >&2
+	exit 1
+fi
 sh -n scripts/build-luci-package.sh
 sh -n scripts/integration-check.sh
 sh -n scripts/service-check.sh
@@ -454,6 +608,24 @@ const tabs = fs.readFileSync(`${base}/tabs.js`, 'utf8');
 if (!/cbi-tab-inactive/.test(tabs) || !/watchActivation/.test(tabs))
 	throw new Error('tabs.js must dispatch cbi-tab-inactive and expose watchActivation()');
 
+/* Every JS module under view/ is loaded through LuCI.require(), whose loader
+ * rejects any factory not returning a Class subclass constructor with
+ * "<name> factory yields invalid constructor" (seen on OpenWrt 25.12 LuCI).
+ * Guard all view modules, especially the tabs helper that used to return a
+ * plain object literal. */
+for (const file of fs.readdirSync(base).filter(f => f.endsWith('.js'))) {
+	const src = fs.readFileSync(`${base}/${file}`, 'utf8');
+	if (/^return\s*\{/m.test(src))
+		throw new Error(`${file}: LuCI factory must return view.extend()/baseclass.extend(), not a plain object`);
+}
+if (!/return\s+baseclass\.extend\(\{/.test(tabs))
+	throw new Error('tabs.js must return baseclass.extend() so Class.isSubclass() accepts it');
+for (const file of fs.readdirSync(`${base}/parts`).filter(f => f.endsWith('.js'))) {
+	const src = fs.readFileSync(`${base}/parts/${file}`, 'utf8');
+	if (/^return\s*\{/m.test(src))
+		throw new Error(`parts/${file}: LuCI factory must return baseclass.extend(), not a plain object`);
+}
+
 let rejected = false;
 try {
 	assertPostMountPoll(
@@ -580,3 +752,48 @@ grep -q 'rollback' root/usr/libexec/rpcd/luci.oxidns || {
 	echo "write paths need a rollback path on failure" >&2
 	exit 1
 }
+
+# [runtime trust root] pin manifest must be well-formed and self-consistent
+# with the build-time hashes; rpcd must fail closed when no pin is present.
+node <<'NODE'
+const fs = require('fs');
+const pins = JSON.parse(fs.readFileSync('root/usr/share/oxidns/runtime-pins.json', 'utf8'));
+const sha = /^[0-9a-f]{64}$/;
+for (const key of ['core', 'rules', 'geoip', 'geosite']) {
+  if (!pins[key] || !/^(?:rules-v)?v?[0-9][0-9A-Za-z.\-_]*$/.test(String(pins[key].tag)))
+    throw new Error(`${key}.tag missing or invalid`);
+  if (!sha.test(pins[key].sha256))
+    throw new Error(`${key}.sha256 must be 64 lowercase hex`);
+}
+if (!sha.test(pins.core.binary_sha256))
+  throw new Error('core.binary_sha256 must be 64 lowercase hex');
+const coreMk = fs.readFileSync('oxidns-core/Makefile', 'utf8');
+for (const [, hash] of coreMk.matchAll(/PKG_HASH:=([0-9a-f]{64})/g)) {
+  if (hash !== pins.core.sha256) continue;
+  process.exit(0);
+}
+throw new Error('core.sha256 must match a PKG_HASH pinned in oxidns-core/Makefile');
+NODE
+if ! grep -q 'release_pin_required' root/usr/libexec/rpcd/luci.oxidns; then
+	echo "runtime updates must fail closed when no pin is available" >&2
+	exit 1
+fi
+# G1: geo downloads must never fall back to a mutable release path and must
+# reject a missing digest instead of silently trusting the bytes.
+if grep -q '/releases/latest/download/' root/usr/libexec/rpcd/luci.oxidns; then
+	echo "geo defaults must use a pinned release tag, not releases/latest" >&2
+	exit 1
+fi
+if ! grep -q 'has no valid SHA-256 pin' root/usr/libexec/rpcd/luci.oxidns; then
+	echo "geo downloads must fail closed when the SHA-256 pin is missing" >&2
+	exit 1
+fi
+if ! grep -q 'custom GeoIP URL requires' root/usr/libexec/rpcd/luci.oxidns; then
+	echo "custom geo URLs must require an explicit SHA-256 pin" >&2
+	exit 1
+fi
+if ! awk '/^default_api_listen\(\) \{/{f=1} f{print} f&&/^}/{exit}' \
+	root/usr/libexec/rpcd/luci.oxidns | grep -q '127.0.0.1'; then
+	echo "API listen fallback must be loopback, not 0.0.0.0" >&2
+	exit 1
+fi

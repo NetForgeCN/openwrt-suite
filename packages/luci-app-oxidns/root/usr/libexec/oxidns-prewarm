@@ -54,6 +54,25 @@ cleanup() {
 	WORK_DIR=""
 }
 
+# True when $1 is a dotted-quad IPv4 that is loopback or RFC1918. Mirrors
+# is_private_ipv4() in rpcd/luci.oxidns; kept here so the helper behaves the
+# same when run directly from init.d without the RPC layer.
+private_ipv4() {
+	[ -n "$1" ] || return 1
+	[ -n "$(printf '%s' "$1" | awk -F. '
+		NF != 4 { exit 1 }
+		{
+			for (i = 1; i <= 4; i++)
+				if ($i !~ /^[0-9]+$/ || $i + 0 > 255) exit 1
+			a = $1 + 0; b = $2 + 0
+			if (a == 127 || a == 10) { print "ok"; exit 0 }
+			if (a == 192 && b == 168) { print "ok"; exit 0 }
+			if (a == 172 && b >= 16 && b <= 31) { print "ok"; exit 0 }
+			if (a == 169 && b == 254) { print "ok"; exit 0 }
+			exit 1
+		}')" ]
+}
+
 trap cleanup EXIT HUP INT TERM
 
 load_settings() {
@@ -79,8 +98,15 @@ load_settings() {
 		*) PROTOCOL=udp ;;
 	esac
 	case "$SERVER" in
-		127.0.0.1|192.168.1.1) ;;
-		*) SERVER=127.0.0.1 ;;
+		127.0.0.1) ;;
+		*)
+			# Accept any loopback/private IPv4: the LAN subnet is not always
+			# 192.168.1.0/24, so the old literal-only check silently rewrote
+			# a legitimate LAN address back to 127.0.0.1.
+			if ! private_ipv4 "$SERVER"; then
+				SERVER=127.0.0.1
+			fi
+			;;
 	esac
 	case "$PORT" in
 		''|*[!0-9]*) PORT=5333 ;;
@@ -130,54 +156,25 @@ build_jobs() {
 	' "$PREWARM_FILE" 2>/dev/null | sort -u | awk '{ print "A " $0; print "AAAA " $0 }'
 }
 
-# C2: BusyBox builds differ on the custom-port option. Prefer nslookup on
-# stock OpenWrt, detect -port/-p from its usage text, and fall back to dig if
-# nslookup cannot set the port. Probe stderr is kept for diagnostics.
+# dig is a hard package dependency (bind-dig). The BusyBox resolver applet is
+# not used: its custom-port flag differs across builds (-port vs -p vs
+# unsupported), which once made prewarming issue queries to port 53 instead of
+# the listener and silently warm nothing.
 detect_query_tool() {
-	QUERY_TOOL=""
-	NSLOOKUP_PORT_FLAG=""
-	if command -v nslookup >/dev/null 2>&1; then
-		QUERY_TOOL=nslookup
-		USAGE_TEXT="$(nslookup --help 2>&1 || true)"
-		[ -n "$USAGE_TEXT" ] || USAGE_TEXT="$(nslookup -help 2>&1 || true)"
-		case "$USAGE_TEXT" in
-			*'-port'*) NSLOOKUP_PORT_FLAG='-port' ;;
-			*'-p '* | *'-p='*) NSLOOKUP_PORT_FLAG='-p' ;;
-			*)
-				if command -v dig >/dev/null 2>&1; then
-					QUERY_TOOL=dig
-				else
-					PROBE_ERR="$WORK_DIR/nslookup-probe.err"
-					nslookup -type=A -port="$PORT" "$SERVER" "$SERVER" >/dev/null 2>"$PROBE_ERR" || true
-					PROBE_TEXT="$(sed -n '1,2p' "$PROBE_ERR" 2>/dev/null | tr '\n' ' ')"
-					fail "dependency_missing: nslookup does not support a custom DNS port: ${PROBE_TEXT:-unknown}" 2
-				fi
-				;;
-		esac
-	elif command -v dig >/dev/null 2>&1; then
-		QUERY_TOOL=dig
-	else
-		fail "dependency_missing: neither dig nor nslookup is installed" 2
-	fi
+	command -v dig >/dev/null 2>&1 || \
+		fail "dependency_missing: dig is not installed (install bind-dig)" 2
+	QUERY_TOOL=dig
 }
 
 run_query_job() {
 	qtype="$1"
 	name="$2"
 	err_file="$3"
-	if [ "$QUERY_TOOL" = "dig" ]; then
-		tcp_flag=""
-		[ "$PROTOCOL" = "tcp" ] && tcp_flag="+tcp"
-		dig +time="$PREWARM_QUERY_TIMEOUT" +tries="$PREWARM_RETRIES" \
-			@"$SERVER" -p "$PORT" $tcp_flag "$qtype" "$name" \
-			>/dev/null 2>"$err_file"
-	elif [ "$NSLOOKUP_PORT_FLAG" = "-p" ]; then
-		nslookup -type="$qtype" -p "$PORT" "$name" "$SERVER" \
-			>/dev/null 2>"$err_file"
-	else
-		nslookup -type="$qtype" "-port=$PORT" "$name" "$SERVER" \
-			>/dev/null 2>"$err_file"
-	fi
+	tcp_flag=""
+	[ "$PROTOCOL" = "tcp" ] && tcp_flag="+tcp"
+	dig +time="$PREWARM_QUERY_TIMEOUT" +tries="$PREWARM_RETRIES" \
+		@"$SERVER" -p "$PORT" $tcp_flag "$qtype" "$name" \
+		>/dev/null 2>"$err_file"
 }
 
 # P3/P4: one worker per bounded queue. A slow domain only blocks its own
