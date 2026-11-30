@@ -1,20 +1,26 @@
 #!/bin/sh
 # Server-side gate for Lucky LuCI operations.
 #
-# The Lucky core's -baseConfInfo prints AdminPassword in clear text and its
-# -setconf accepts arbitrary keys. Granting those argv patterns to a LuCI
-# session therefore bypasses any browser-side weak-credential or WAN gate.
-# The rpcd ACL only allows this wrapper for those two operations; the wrapper
-# validates the request, redacts the password from read responses and refuses
-# weak credentials / WAN exposure before invoking the core.
+# The Lucky core's -baseConfInfo prints neither AdminAccount nor AdminPassword
+# in 3.8.1 (verified against the bundled binary), and its -setconf accepts
+# arbitrary keys. Granting those argv patterns to a LuCI session therefore
+# bypasses any browser-side weak-credential or WAN gate. The rpcd ACL only
+# allows this wrapper for those operations; the wrapper keeps credential state
+# in a root-only file, refuses weak credentials / WAN exposure, and redacts the
+# password from read responses.
 #
-# Note: the write path still passes the new password to the core as an argv
-# element because the upstream CLI has no stdin/file value option. That value
-# is no longer visible to a LuCI session through -baseConfInfo.
+# The core also holds an exclusive lock on its config directory while it runs.
+# -setconf starts its own short-lived "host" and fails with
+# "configuration directory is already in use by another Lucky process"
+# when the daemon is up, so the caller must stop it and wait via wait-idle
+# before any write.
 set -eu
 
 PROG=/usr/bin/lucky
 DEFAULT_CONFDIR=/etc/config/lucky.daji
+STATE_NAME=.netforge-cred-state
+FIRST_NAME=.first-login-required
+INITIAL_CRED_FILE=/etc/lucky-initial-credentials
 
 log() { logger -t lucky-gate -p daemon.warn "$*" 2>/dev/null || true; }
 fail() {
@@ -28,15 +34,18 @@ valid_confdir() {
 	[ -n "$dir" ] || return 1
 	case "$dir" in /*) ;; *) return 1 ;; esac
 	case "$dir" in *..*) return 1 ;; esac
-	case "$dir" in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._-]*) return 1 ;; esac
+	case "$dir" in *[!A-Za-z0-9/._-]*) return 1 ;; esac
 	[ ! -L "$dir" ] || return 1
 	return 0
 }
 
+state_file() { printf '%s/%s' "$1" "$STATE_NAME"; }
+first_file() { printf '%s/%s' "$1" "$FIRST_NAME"; }
+
 weak_account() {
 	local a
 	a=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
-	[ -n "$a" ] || return 0
+	[ "${#a}" -ge 3 ] || return 0
 	case "$a" in
 		666|666666|123|admin|root|lucky|test|guest|user|password|123456) return 0 ;;
 	esac
@@ -49,7 +58,7 @@ weak_password() {
 	[ -n "$p" ] || return 0
 	pl=$(printf '%s' "$p" | tr 'A-Z' 'a-z')
 	case "$pl" in
-		666|666666|66666666|123|123456|12345678|admin|admin123|password|password123|root|root123|lucky|lucky666|qwerty|abc123|111111|000000|123456|12345678|123456789) return 0 ;;
+		666|666666|66666666|123|123456|12345678|admin|admin123|password|password123|root|root123|lucky|lucky666|qwerty|abc123|111111|000000|123456789) return 0 ;;
 	esac
 	[ "${#p}" -ge 8 ] || return 0
 	case "$p" in *[!0-9]*) ;; *) return 0 ;; esac
@@ -67,16 +76,25 @@ weak_credential() {
 	return 1
 }
 
-# Extract a simple JSON string field. Lucky emits compact JSON; flatten any
-# newlines so a field/value split across lines is still found.
-json_string_field() {
-	local json field re
-	json=$(printf '%s' "$1" | tr -d '\n\r')
-	field=$2
-	re="\"$field\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
-	printf '%s\n' "$json" |
-		grep -o "$re" | head -n 1 |
-		sed -E "s/^\"$field\"[[:space:]]*:[[:space:]]*\"//; s/\"$//"
+# Credential state is authoritative for the LuCI warning badge: the core does
+# not expose the current account/password to -baseConfInfo. A missing state
+# file means "unknown", which is treated as weak.
+state_set() {
+	local dir="$1" key="$2" file tmp
+	file="$(state_file "$dir")"
+	tmp="$file.tmp.$$"
+	{ [ -f "$file" ] && grep -v "^$key=" "$file"; printf '%s=strong\n' "$key"; } >"$tmp" 2>/dev/null || true
+	mv -f "$tmp" "$file" 2>/dev/null || fail "cannot update credential state"
+	chmod 600 "$file" 2>/dev/null || true
+}
+
+state_strong() {
+	local dir="$1" file
+	file="$(state_file "$dir")"
+	[ -f "$file" ] || return 1
+	grep -q '^AdminAccount=strong$' "$file" || return 1
+	grep -q '^AdminPassword=strong$' "$file" || return 1
+	return 0
 }
 
 read_conf() {
@@ -84,37 +102,62 @@ read_conf() {
 	"$PROG" -baseConfInfo -cd "$1" 2>/dev/null || fail "cannot read Lucky configuration"
 }
 
-# Strip AdminPassword and inject a server-computed WeakCredential flag so the
-# browser never needs the plaintext password to render the security badge.
+# Strip AdminPassword and inject server-computed flags so the browser never
+# needs the plaintext password to render the security badge.
 redact_info() {
-	local json weak
+	local json weak first
 	json=$1
 	weak=$2
+	first=$3
 	printf '%s\n' "$json" | tr -d '\n\r' |
 		sed -E \
 			-e 's/("AdminPassword"[[:space:]]*:[[:space:]]*)"([^"\\]|\\.)*"/\1"<redacted>"/g' \
-			-e "s/(\"BaseConfigure\"[[:space:]]*:[[:space:]]*\{)/\1\"WeakCredential\":$weak,/"
+			-e "s/(\"BaseConfigure\"[[:space:]]*:[[:space:]]*\{)/\1\"WeakCredential\":$weak,\"FirstLoginRequired\":$first,/"
+}
+
+core_running() {
+	if command -v pidof >/dev/null 2>&1; then
+		pidof lucky >/dev/null 2>&1 && return 0
+	fi
+	for p in /proc/[0-9]*; do
+		[ -r "$p/comm" ] || continue
+		[ "$(cat "$p/comm" 2>/dev/null)" = lucky ] && return 0
+	done
+	return 1
 }
 
 cmd_info() {
 	[ "$#" -eq 1 ] || fail "usage: lucky-gate info <configdir>"
-	local dir="$1" json account password weak out
+	local dir="$1" json weak first out account=''
 	valid_confdir "$dir" || fail "invalid configdir: $dir"
 	json=$(read_conf "$dir")
-	account=$(json_string_field "$json" AdminAccount)
-	password=$(json_string_field "$json" AdminPassword)
-	if weak_credential "$account" "$password"; then
-		weak=true
-	else
+	if state_strong "$dir"; then
 		weak=false
+	else
+		weak=true
 	fi
-	out=$(redact_info "$json" "$weak")
+	if [ -f "$(first_file "$dir")" ]; then
+		first=true
+		# The core does not return the account either. Expose only the
+		# generated account (never the password) while the first-login marker
+		# is set, so the dialog can prefill what is currently installed.
+		[ -r "$INITIAL_CRED_FILE" ] &&
+			account=$(sed -n 's/^account: //p' "$INITIAL_CRED_FILE" 2>/dev/null | head -n 1)
+	else
+		first=false
+	fi
+	out=$(redact_info "$json" "$weak" "$first")
+	case "$account" in
+		''|*[!A-Za-z0-9]*) ;;
+		*) out=$(printf '%s' "$out" |
+			sed -E "s/(\"BaseConfigure\"[[:space:]]*:[[:space:]]*\{)/\1\"AdminAccount\":\"$account\",/") ;;
+	esac
 	printf '%s\n' "$out"
 }
 
 cmd_set() {
 	[ "$#" -eq 3 ] || fail "usage: lucky-gate set <key> <value> <configdir>"
-	local key="$1" value="$2" dir="$3" json account password
+	local key="$1" value="$2" dir="$3" left
 	valid_confdir "$dir" || fail "invalid configdir: $dir"
 
 	case "$key" in
@@ -128,8 +171,15 @@ cmd_set() {
 			[ "$value" -ge 1 ] && [ "$value" -le 65535 ] || fail "invalid admin port"
 			;;
 		SetSafeURL)
-			[ -n "$value" ] || fail "empty SafeURL"
-			case "$value" in *[!A-Za-z0-9/._-]*) fail "invalid SafeURL" ;; esac
+			# Empty is how LuCI disables the safe URL, and the core accepts it.
+			# The whitelist must stay identical to config.js, otherwise a
+			# perfectly valid path is rejected with an opaque error.
+			case "$value" in
+				''|/*) ;;
+				*) fail "SafeURL must start with /" ;;
+			esac
+			left=$(printf '%s' "$value" | tr -d 'A-Za-z0-9._~@!$&()*+,;/=')
+			[ -z "$left" ] || fail "invalid SafeURL"
 			;;
 	esac
 
@@ -138,25 +188,77 @@ cmd_set() {
 			weak_account "$value" && fail "weak admin account rejected"
 			;;
 		AdminPassword)
-			json=$(read_conf "$dir")
-			account=$(json_string_field "$json" AdminAccount)
 			weak_password "$value" && fail "weak admin password rejected"
-			[ "$value" != "$account" ] || fail "password must differ from account"
+			# Do not try to compare with a read-back AdminAccount: -baseConfInfo
+			# never returns it. config.js checks password != account on submit.
 			;;
 		AllowInternetaccess)
 			case "$value" in
 				true|TRUE|True|1)
-					json=$(read_conf "$dir")
-					account=$(json_string_field "$json" AdminAccount)
-					password=$(json_string_field "$json" AdminPassword)
-					weak_credential "$account" "$password" &&
-						fail "refusing WAN exposure while credentials are weak"
+					state_strong "$dir" || fail "refusing WAN exposure while credentials are weak"
 					;;
 			esac
 			;;
 	esac
 
-	exec "$PROG" -setconf -key "$key" -value "$value" -cd "$dir"
+	if ! out=$("$PROG" -setconf -key "$key" -value "$value" -cd "$dir" 2>&1); then
+		detail=$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)
+		fail "failed to write $key: $detail"
+	fi
+	case "$key" in
+		AdminAccount|AdminPassword) state_set "$dir" "$key" ;;
+	esac
+}
+
+# The core's -setconf starts its own host and needs the config-dir lock. Wait
+# until /etc/init.d/lucky stop has really reaped the daemon before writing.
+cmd_wait_idle() {
+	[ "$#" -eq 1 ] || fail "usage: lucky-gate wait-idle <configdir>"
+	local dir="$1" i=0
+	valid_confdir "$dir" || fail "invalid configdir: $dir"
+	while core_running; do
+		[ "$i" -lt 30 ] || fail "Lucky core still running; configuration directory is in use"
+		sleep 1
+		i=$((i + 1))
+	done
+}
+
+cmd_ack_first_login() {
+	[ "$#" -eq 1 ] || fail "usage: lucky-gate ack-first-login <configdir>"
+	local dir="$1"
+	valid_confdir "$dir" || fail "invalid configdir: $dir"
+	rm -f "$(first_file "$dir")" || fail "cannot clear the first-login marker"
+}
+
+# Fresh installs must not inherit Lucky's built-in 666/666 account. Generate a
+# random strong pair before the daemon starts; the generated password is also
+# stored root-only so it can be recovered if the user closes the LuCI dialog.
+cmd_seed() {
+	[ "$#" -eq 1 ] || fail "usage: lucky-gate seed <configdir>"
+	local dir="$1" account password tries=0 raw
+	valid_confdir "$dir" || fail "invalid configdir: $dir"
+	state_strong "$dir" && return 0
+	[ -x "$PROG" ] || fail "Lucky core binary not found"
+
+	raw=''
+	while [ "${#raw}" -lt 40 ] && [ "$tries" -lt 20 ]; do
+		raw="$raw$(head -c 160 /dev/urandom 2>/dev/null | LC_ALL=C tr -dc 'A-Za-z0-9')"
+		tries=$((tries + 1))
+	done
+	[ "${#raw}" -ge 40 ] || fail "cannot read /dev/urandom"
+	account="adm$(printf '%s' "$raw" | cut -c1-10)"
+	password="$(printf '%s' "$raw" | cut -c11-30)!Ab7"
+
+	"$PROG" -setconf -key AdminAccount -value "$account" -cd "$dir" >/dev/null 2>&1 ||
+		fail "cannot seed a random Lucky account"
+	"$PROG" -setconf -key AdminPassword -value "$password" -cd "$dir" >/dev/null 2>&1 ||
+		fail "cannot seed a random Lucky password"
+	state_set "$dir" AdminAccount
+	state_set "$dir" AdminPassword
+	: >"$(first_file "$dir")" || fail "cannot create the first-login marker"
+	if printf '%s\n' "account: $account" "password: $password" >"$INITIAL_CRED_FILE" 2>/dev/null; then
+		chmod 600 "$INITIAL_CRED_FILE" 2>/dev/null || true
+	fi
 }
 
 [ "$#" -ge 1 ] || fail "missing command"
@@ -165,5 +267,8 @@ shift
 case "$cmd" in
 	info) cmd_info "$@" ;;
 	set) cmd_set "$@" ;;
+	wait-idle) cmd_wait_idle "$@" ;;
+	ack-first-login) cmd_ack_first_login "$@" ;;
+	seed) cmd_seed "$@" ;;
 	*) fail "unknown command: $cmd" ;;
 esac

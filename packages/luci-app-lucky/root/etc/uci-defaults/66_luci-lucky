@@ -1,17 +1,39 @@
 #!/bin/sh
 
-if ! uci -q batch <<-EOF >/dev/null
-	delete ucitrack.@lucky[-1]
-	add ucitrack lucky
-	set ucitrack.@lucky[-1].init=lucky
-	commit ucitrack
-EOF
-then
-	logger -t luci-lucky -p daemon.warn "failed to register the ucitrack entry"
-fi
+# 25.12 removed ucitrack entirely (no /etc/init.d/ucitrack, no
+# /usr/share/ucitrack). lucky.init already registers a procd reload trigger
+# for the "lucky" config, so there is nothing to register here; writing to a
+# non-existent ucitrack config only produced "Entry not found" at boot.
 
 chmod 0755 /usr/bin/luckyarch 2>/dev/null || \
 	logger -t luci-lucky -p daemon.warn "failed to make /usr/bin/luckyarch executable"
+
+# Lucky's built-in login is 666/666. Seed a random strong credential before
+# the daemon starts, otherwise a freshly flashed device is reachable with the
+# well-known default until somebody happens to open the LuCI page. The gate
+# is idempotent: it does nothing once credential state exists.
+CONFDIR='/etc/config/lucky.daji'
+if [ -f /etc/config/lucky ]; then
+	configured="$(uci -q get lucky.@lucky[0].configdir 2>/dev/null || true)"
+	case "$configured" in
+		/*)
+			case "$configured" in
+				*..*) ;;
+				*[!A-Za-z0-9/._-]*) ;;
+				*) [ ! -L "$configured" ] && CONFDIR="$configured" ;;
+			esac
+			;;
+	esac
+fi
+mkdir -p "$CONFDIR" 2>/dev/null || \
+	logger -t luci-lucky -p daemon.warn "failed to create Lucky config directory: $CONFDIR"
+
+if [ -x /usr/libexec/lucky-gate ] && [ -x /usr/bin/lucky ]; then
+	/usr/libexec/lucky-gate seed "$CONFDIR" || \
+		logger -t luci-lucky -p daemon.warn "failed to seed random Lucky credentials in $CONFDIR"
+else
+	logger -t luci-lucky -p daemon.err "lucky-gate or Lucky core missing; cannot seed credentials"
+fi
 
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/ 2>/dev/null || \
 	logger -t luci-lucky -p daemon.warn "failed to clear LuCI caches"

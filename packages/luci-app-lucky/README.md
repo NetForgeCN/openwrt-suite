@@ -48,7 +48,36 @@ scripts/bump-version.py
 
 默认后台 `http://<路由器>:16601`，配置目录 `/etc/config/lucky.daji`，UCI 在 `/etc/config/lucky`。LuCI 页面只做服务管理，端口转发 / DDNS / 反代 / ACME / WOL 都在 Lucky 自带后台里。
 
-`LUCI_DEPENDS:=+lucky +luci-base +rpcd +rpcd-mod-file`：`+lucky` 是硬约束，保证选界面必然带上核心；后两项是 `fs.exec` / 服务状态查询所需。rpcd ACL 只放行 `/usr/bin/lucky -info` 和 `/usr/libexec/lucky-gate info|set *`，**不再**把核心的 `-baseConfInfo *` / `-setconf *` 暴露给 LuCI 会话。服务端 `lucky-gate` 会对读取结果删除 `AdminPassword` 并注入 `WeakCredential` 标记，对写入校验键名/取值、强口令和 WAN 前置条件；浏览器端检查仅作第一道提示。`configdir` 在界面、gate 和 init 脚本里都做白名单校验，并拒绝符号链接。核心 CLI 只接受 `-value <argv>`，因此新密码写入时仍会短暂出现在核心进程 argv 中，但 LuCI 会话已无法再读回明文密码。
+`LUCI_DEPENDS:=+lucky +luci-base +rpcd +rpcd-mod-file`：`+lucky` 是硬约束，保证选界面必然带上核心；后两项是 `fs.exec` / 服务状态查询所需。rpcd ACL 只放行 `/usr/bin/lucky -info` 和 `/usr/libexec/lucky-gate info|set|wait-idle|ack-first-login *`，**不再**把核心的 `-baseConfInfo *` / `-setconf *` 暴露给 LuCI 会话。核心 3.8.1 的 `-baseConfInfo` 实际并不输出 `AdminAccount` / `AdminPassword`，所以 `lucky-gate` 把凭据强弱记在配置目录里的 root-only 状态文件（`.netforge-cred-state`）中，并据此注入 `WeakCredential` / `FirstLoginRequired`；写入仍校验键名、取值、强口令和 WAN 前置条件。`configdir` 在界面、gate 和 init 脚本里都做白名单校验，并拒绝符号链接。核心 CLI 只接受 `-value <argv>`，因此新密码写入时仍会短暂出现在核心进程 argv 中，但 LuCI 会话已无法再读回明文密码。
+
+## 首次登录与 666/666
+
+`666/666` 是 **Lucky 内核自带的默认账号**，不是本仓库写进配置的（`e250fd3` 早已删掉硬编码）。只靠浏览器/WAN 开关拦不住它：内核只要发现配置里没有账号，就仍然接受 666。已在构建机上用 3.8.1 内核二进制实测确认：全新配置目录初始化后直接用 666 就能登录管理后台。
+
+刷机/升级后第一次开机，`root/etc/uci-defaults/66_luci-lucky` 调用 `lucky-gate seed`：
+
+1. 从 `/dev/urandom` 生成随机账号（`adm` + 10 位）和 24 位强密码（含大小写、数字、符号）；
+2. 用内核 `-setconf` 写入配置目录——此时守护进程尚未启动，不会撞目录锁；
+3. 写 root-only 状态文件并落下 `.first-login-required` 标记；
+4. 初始密码另存一份到 `/etc/lucky-initial-credentials`（0600），供忘记时恢复。
+
+随机密码只用于**过渡**。LuCI 页面检测到 `FirstLoginRequired` 会自动弹出设置密码对话框，要求改成自己的账号密码；保存成功后 `ack-first-login` 清掉标记。对话框提供账号/密码「随机生成」按钮和每个密码框的小眼睛（显示/隐藏），账号、密码、确认密码三行左对齐、输入框等宽。已装机器的升级同样会重新播种一次（若状态文件存在则幂等跳过）。
+
+配置写入还有一处 25.12 特有坑：Lucky 的 `-setconf` 会启动自己的 host 并独占配置目录，守护进程在跑时直接调用会报 `configuration directory is already in use by another Lucky process ... context deadline exceeded`。因此 LuCI 的所有配置写入**无条件**走「`stop` → `lucky-gate wait-idle`（最多等 30 秒且要求进程真的退出）→ 写入 → `start`」，不依赖 `service.list` 的运行状态判断（它会滞后或漏报实例，一旦误判就会直接撞锁）；`lucky.init` 本身尊重 UCI 的 `enabled=0`，所以服务原本停止时多调一次 `start` 也不会把它拉起来。失败时兜底把服务拉回来。25.12 已删除 `ucitrack`，uci-defaults 不再写不存在的 `ucitrack` 配置；重载走 `lucky.init` 里 `procd_add_reload_trigger`。
+
+
+## 全功能审查（r4 顺带修掉的问题）
+
+| 功能 | 症状 | 处理 |
+|---|---|---|
+| 状态轮询 | `poll.add()` 会同步 step 一次，那时页面尚未挂载，旧守卫立刻 `remove()`，状态再也不刷新 | 容忍前 3 次未挂载 tick，挂载后清零计数 |
+| 弱凭据徽章 / WAN 开关 | 内核 3.8.1 的 `-baseConfInfo` 根本不返回账号密码，前端 `isWeakCredential(conf.*)` 恒为真，徽章永远是「弱凭据」、WAN 永远无法开启 | 只使用 `lucky-gate` 注入的 `WeakCredential`；读取失败按弱处理 |
+| 首次登录弹窗 | 依赖 250 ms 定时器，视图切换时可能丢失 | `renderDashboard()` 之后直接弹出 |
+| Safe URL 清空 | 前端允许空、gate 拒绝空；且内核实测不接受 `?` `#` `:` `%` | gate 接受空值，前后端白名单统一为内核真正接受的字符集 |
+| 后台访问端口 | 与凭据写入同样撞目录锁；链接还引用了内核不存在的 `AdminWebListenTLSPort` | 统一走 stop → wait-idle → write → start；链接只用 `AdminWebListenPort` |
+| 服务启停按钮 | `fs.exec` 返回非 0 时仍报成功；`uci.apply()` 触发 procd reload 和显式动作竞态 | `serviceAction()` 检查 `res.code`；只 `uci.save()` |
+| 配置目录白名单 | 字符集合漏了 1/2/3/4，含这些数字的路径被静默回退到默认目录 | 三处统一为 `A-Za-z0-9` |
+| 未保存的编辑 | `refreshAll()` 里的 `uci.unload()` 会丢弃 Basic Settings 里尚未保存的改动 | 去掉 `uci.unload()` |
 
 ## 在 OpenWrt 源码树里用
 
@@ -86,9 +115,21 @@ wget -O dl/lucky_3.8.1_Linux_x86_64.tar.gz \
 ## 验收
 
 ```bash
+sh scripts/check.sh                  # 静态断言 + shell/node/JSON 语法检查
 python3 scripts/verify-bundle.py     # 静态检查：pin / hash / +lucky / 零运行时下载
 python3 scripts/bump-version.py      # 手动检查官网最新版（已是最新则不动）
 ```
+
+前端回归用真实 25.12 LuCI 客户端（jsdom，只伪造 ubus 传输）驱动整页：
+
+```bash
+npm install --prefix /tmp/luci-check jsdom
+LUCI_RES=/path/to/openwrt/feeds/luci/modules/luci-base/htdocs/luci-static/resources \
+  node scripts/luci-client-check.mjs
+# jsdom 若不在 Node 解析路径里：ln -s /tmp/luci-check/node_modules scripts/node_modules
+```
+
+`--sabotage` 会还原「不先停服务就写配置」的旧顺序，用来证明测试不是空转：40/40 变 30/41。
 
 编译后确认核心真的在固件里：
 

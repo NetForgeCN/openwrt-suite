@@ -128,7 +128,8 @@ if GATE.is_file():
     gate = read_text(GATE)
     for needle in ("weak_password()", "weak_credential()", "WeakCredential",
                    "refusing WAN exposure while credentials are weak",
-                   'exec "$PROG" -setconf'):
+                   '"$PROG" -setconf -key "$key"',
+                   "cmd_wait_idle()", "cmd_seed()", "FirstLoginRequired"):
         check(needle in gate, f"lucky-gate must contain {needle!r}")
 
 # 6. Pinned hashes in the Makefile must match assets.json and the bump helper.
@@ -200,7 +201,12 @@ check("function isWeakCredential(" in config_js and "function isWeakPassword(" i
       "config.js must implement weak-credential detection")
 check("WEAK_PASSWORDS" in config_js and "s.length < 8" in config_js,
       "config.js credential checks must reject short and well-known passwords")
-check(config_js.index("isWeakCredential(conf.AdminAccount, conf.AdminPassword)") <
+# The core does not return AdminAccount/AdminPassword at all, so a browser-side
+# check on those fields is always true and blocks every WAN enable. The gate
+# injects WeakCredential instead; assert the read-back guess is gone.
+check("isWeakCredential(conf.AdminAccount" not in config_js,
+      "config.js must not guess credential strength from fields the core never returns")
+check(config_js.index("conf.WeakCredential") <
       config_js.index("setLuckyConf(state.configDir, 'AllowInternetaccess'"),
       "config.js must check credential strength before enabling WAN access")
 check("Set credentials" in config_js and "setLuckyConf(state.configDir, 'AdminAccount'" in config_js,
@@ -208,7 +214,7 @@ check("Set credentials" in config_js and "setLuckyConf(state.configDir, 'AdminAc
 check("fs.exec('/usr/bin/lucky', ['-baseConfInfo'" not in config_js and
       "fs.exec('/usr/bin/lucky', args)" not in config_js,
       "config.js must not call the core's baseConfInfo/setconf directly")
-check("fs.exec('/usr/libexec/lucky-gate', ['info'" in config_js and
+check("runGate(['info', configDir]" in config_js and
       "fs.exec('/usr/libexec/lucky-gate', args)" in config_js,
       "config.js must use lucky-gate for base configuration and setconf")
 check("conf.WeakCredential" in config_js,

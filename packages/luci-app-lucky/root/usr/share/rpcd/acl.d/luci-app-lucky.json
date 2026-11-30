@@ -17,6 +17,8 @@
 		"write": {
 			"file": {
 				"/usr/libexec/lucky-gate set *": [ "exec" ],
+				"/usr/libexec/lucky-gate wait-idle *": [ "exec" ],
+				"/usr/libexec/lucky-gate ack-first-login *": [ "exec" ],
 				"/etc/init.d/lucky": [ "exec" ],
 				"/etc/init.d/lucky *": [ "exec" ]
 			},

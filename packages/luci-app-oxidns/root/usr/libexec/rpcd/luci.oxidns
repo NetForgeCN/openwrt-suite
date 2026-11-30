@@ -23,6 +23,20 @@ CORE_PROGRESS_LOG="$CORE_PROGRESS_DIR/core-progress.log"
 CORE_LOCK_DIR="$CORE_PROGRESS_DIR/core-operation.lock"
 CORE_LOCK_HELD=0
 AUTH_LIB="${OXIDNS_AUTH_LIB:-/usr/libexec/oxidns-auth}"
+# Fail closed if the shared loader is missing or unreadable: define the
+# variables and a no-op loader first so every credential path degrades to "no
+# credentials" instead of dying on an unbound variable (`set -u`) or on
+# "load_api_credentials: command not found". The library overrides both.
+AUTH_FILE="${OXIDNS_AUTH_FILE:-/etc/oxidns/api-auth.env}"
+AUTH_FILE_PRESENT=0
+AUTH_FILE_SAFE=0
+AUTH_FILE_MODE=''
+API_USER=''
+API_PASS=''
+load_api_credentials() {
+	API_USER=''
+	API_PASS=''
+}
 [ -r "$AUTH_LIB" ] && . "$AUTH_LIB"
 
 # Rule subscriptions. The baseline ships with the oxidns-rules-baseline
@@ -31,6 +45,18 @@ AUTH_LIB="${OXIDNS_AUTH_LIB:-/usr/libexec/oxidns-auth}"
 # files are seeded from the baseline by /etc/init.d/oxidns at boot, which is
 # what keeps "a rule file disappeared" from turning into "the service refuses
 # to start".
+#
+# Rules are a DATA channel and are deliberately NOT part of the firmware trust
+# root: both rules_check and rules_update resolve the newest published
+# rules-v* release, and the release asset's own SHA-256 digest is what gets
+# verified. Pinning the channel to a tag baked into the firmware (which
+# runtime-pins.json used to do with a `rules` entry) froze every device at the
+# baseline it shipped with: the page resolved "newest" to the pinned tag, saw
+# it was byte-identical to the installed set and reported "no update" forever,
+# until the whole firmware was rebuilt. New ad domains and China-list changes
+# are exactly the kind of data that must not need a reflash. The pin still
+# covers `core` (an executable, where the firmware really is the only trust
+# anchor) and the geo data defaults.
 RULES_DIR="${OXIDNS_RULES_DIR:-/etc/oxidns/rules}"
 RULES_BASELINE_DIR="${OXIDNS_RULES_BASELINE_DIR:-/usr/share/oxidns/rules-baseline}"
 RULES_REPOSITORY="${OXIDNS_RULES_REPOSITORY:-NetForgeCN/luci-app-oxidns}"
@@ -3004,12 +3030,27 @@ valid_upload_path() {
 
 # S2: static validation only. NEVER execute an uploaded binary as root during
 # validation or reporting; service restart is the only intended execution.
+#
+# The ELF magic is compared with `dd | cmp` against a 4-byte reference file
+# rather than parsed out of `od -An -tx1` output. OpenWrt 25.12 ships a busybox
+# that does not build the od or base64 applets and this package does not depend
+# on coreutils-od, so the previous implementation read an empty MAGIC string on
+# every stock image and rejected every upload with "not an ELF binary".
+# `dd` and `cmp` are part of the base image and always available.
 validate_uploaded_binary() {
 	BIN="$1"
 	[ -f "$BIN" ] && [ ! -L "$BIN" ] || return 1
-	MAGIC="$(dd if="$BIN" bs=4 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
-	[ "$MAGIC" = "7f454c46" ] || return 1
-	return 0
+	ELF_REF="$(mktemp "$TMP_ROOT/oxidns-elf-magic.XXXXXX" 2>/dev/null)" || return 1
+	if ! printf '\177ELF' > "$ELF_REF" 2>/dev/null; then
+		rm -f "$ELF_REF"
+		return 1
+	fi
+	if dd if="$BIN" bs=4 count=1 2>/dev/null | cmp -s - "$ELF_REF"; then
+		rm -f "$ELF_REF"
+		return 0
+	fi
+	rm -f "$ELF_REF"
+	return 1
 }
 
 # T2: an uploaded core is executed as root. When the firmware ships a runtime
@@ -3224,7 +3265,9 @@ emit_core_upload_install_locked() {
 		json_detailed_error "core_upload_disabled" "core uploads are disabled; set allow_core_upload=1 and grant the core-upload ACL group" "validate_uploaded_core" "allow_core_upload=$ALLOW_CORE_UPLOAD"
 		return 1
 	fi
-	if ! require_commands tar mktemp od sha256sum; then
+	# `od` is intentionally NOT required: OpenWrt 25.12's busybox has no od
+	# applet, and the ELF magic check no longer needs it (dd + cmp instead).
+	if ! require_commands tar mktemp sha256sum dd cmp; then
 		return 1
 	fi
 
@@ -3541,39 +3584,26 @@ rules_resolve_release() {
 	RULES_SHA256=""
 	RULES_SIZE=""
 
-	# T1: pin first. A firmware-supplied rules tag skips the mutable
-	# releases?per_page=100 listing entirely, so a pushed/retagged release
-	# cannot change the trust root. Without a pin, require explicit opt-in.
-	RULES_POLICY_RC=0
-	runtime_pin_policy rules || RULES_POLICY_RC=$?
-	if [ "$RULES_POLICY_RC" -eq 2 ]; then
-		RULES_RESOLVE_ERROR="rules updates require a firmware runtime pin or allow_unpinned_release=1"
+	# Always resolve the newest published release. Rules are data, not an
+	# executable: see the note at the top of the rules block for why the
+	# firmware pin must not apply here. Trust comes from the release asset's
+	# own digest, which is verified before anything is unpacked or swapped in.
+	RELEASES_FILE="$WORK_DIR/releases.json"
+	if ! download_file "$GITHUB_API_BASE/repos/$RULES_REPOSITORY/releases?per_page=100" "$RELEASES_FILE"; then
+		RULES_RESOLVE_ERROR="cannot list releases: ${DOWNLOAD_ERROR:-unknown}"
 		core_progress_log "error" "$RULES_RESOLVE_ERROR"
 		return 1
 	fi
-	if [ "$RULES_POLICY_RC" -eq 0 ]; then
-		RULES_TAG="$RUNTIME_PIN_TAG"
-		core_progress_log "info" "pinned rules release: $RULES_TAG"
-		syslog_service_event "rules release pinned to $RULES_TAG"
-	else
-		core_progress_log "warn" "unpinned rules update: trust root is releases?per_page=100"
-		syslog_service_event "WARNING unpinned rules update via releases listing"
-		RELEASES_FILE="$WORK_DIR/releases.json"
-		if ! download_file "$GITHUB_API_BASE/repos/$RULES_REPOSITORY/releases?per_page=100" "$RELEASES_FILE"; then
-			RULES_RESOLVE_ERROR="cannot list releases: ${DOWNLOAD_ERROR:-unknown}"
-			core_progress_log "error" "$RULES_RESOLVE_ERROR"
-			return 1
-		fi
-		TAG_RC=0
-		rules_latest_tag "$RELEASES_FILE" || TAG_RC=$?
-		if [ "$TAG_RC" -ne 0 ]; then
-			return 1
-		fi
-		if [ -z "$RULES_TAG" ]; then
-			core_progress_log "warn" "no $RULES_TAG_PREFIX* release in $RULES_REPOSITORY (tags: ${RULES_TAG_LIST:-none})"
-			return 2
-		fi
+	TAG_RC=0
+	rules_latest_tag "$RELEASES_FILE" || TAG_RC=$?
+	if [ "$TAG_RC" -ne 0 ]; then
+		return 1
 	fi
+	if [ -z "$RULES_TAG" ]; then
+		core_progress_log "warn" "no $RULES_TAG_PREFIX* release in $RULES_REPOSITORY (tags: ${RULES_TAG_LIST:-none})"
+		return 2
+	fi
+	syslog_service_event "rules release resolved to newest published: $RULES_TAG"
 	RULES_VERSION="${RULES_TAG#"$RULES_TAG_PREFIX"}"
 	core_progress_log "info" "resolved rules release: $RULES_TAG"
 
@@ -3594,14 +3624,6 @@ rules_resolve_release() {
 	RULES_URL="$SELECT_URL"
 	RULES_SHA256="$SELECT_SHA256"
 	RULES_SIZE="$SELECT_SIZE"
-	# T1: firmware pin is authoritative for rules too. Applies to both the
-	# check and the update path because both call this resolver.
-	if [ "$RULES_POLICY_RC" -eq 0 ] && [ "$RULES_SHA256" != "$RUNTIME_PIN_SHA256" ]; then
-		RULES_RESOLVE_ERROR="rules asset digest does not match the firmware runtime pin"
-		core_progress_log "error" "$RULES_RESOLVE_ERROR"
-		syslog_service_event "BLOCKED rules asset digest/pin mismatch: $RULES_ASSET"
-		return 1
-	fi
 	return 0
 }
 
@@ -3722,7 +3744,10 @@ emit_rules_check() {
 
 	CURRENT_VERSION="$(rules_version_of "$RULES_DIR/$RULES_VERSION_FILE")"
 	UPDATE_AVAILABLE=0
-	if [ "$CURRENT_VERSION" != "$RULES_VERSION" ]; then
+	# Only a strictly newer release counts as an update. The listing can lag
+	# behind a working copy installed from a release that was later removed;
+	# re-installing the older set on every check would be a silent downgrade.
+	if [ -z "$CURRENT_VERSION" ] || [ "$(version_cmp "$RULES_VERSION" "$CURRENT_VERSION")" = "1" ]; then
 		UPDATE_AVAILABLE=1
 	fi
 	for FILE_NAME in $(rules_files); do
@@ -3792,6 +3817,17 @@ emit_rules_update_locked() {
 	if ! valid_sha256 "$RULES_SHA256"; then
 		rm -rf "$WORK_DIR"
 		json_detailed_error "release_digest_missing" "the rules release asset has no SHA256 digest" "verify_release_digest" "asset=$RULES_ASSET"
+		return 1
+	fi
+
+	# The channel follows the newest published release, so a working copy can
+	# legitimately be newer than it (release withdrawn, or a device updated
+	# before a rebuild). Refuse to walk backwards.
+	INSTALLED_VERSION="$(rules_version_of "$RULES_DIR/$RULES_VERSION_FILE")"
+	if [ -n "$INSTALLED_VERSION" ] &&
+	   [ "$(version_cmp "$RULES_VERSION" "$INSTALLED_VERSION")" = "-1" ]; then
+		rm -rf "$WORK_DIR"
+		json_detailed_error "rules_downgrade_refused" "the newest published rules are older than the installed set; refusing to downgrade" "resolve_release" "installed=$INSTALLED_VERSION latest=$RULES_VERSION"
 		return 1
 	fi
 
@@ -4072,18 +4108,59 @@ emit_rules_restore_locked() {
 	printf '}\n'
 }
 
+# Port the OxiDNS core actually listens on, read from its own config. The
+# prewarm target must match it; the old fixed default (5333) did not match the
+# config.yaml shipped in the image (listen ":5335") and warmed a closed port.
+detect_listener_port() {
+	LP_CFG="${OXIDNS_CONFIG:-}"
+	[ -n "$LP_CFG" ] || LP_CFG="$(uci -q get oxidns.main.config_path 2>/dev/null || true)"
+	[ -n "$LP_CFG" ] || LP_CFG=/etc/oxidns/config.yaml
+	[ -r "$LP_CFG" ] || return 1
+	# Only a DNS listener counts. The api block also has a `listen:` (default
+	# ":9199"), and taking the first one made prewarm target the HTTP API.
+	awk '
+		/type:[[:space:]]/ { t = $NF; gsub(/"/, "", t); next }
+		/listen:[[:space:]]/ {
+			v = $NF
+			gsub(/"/, "", v)
+			n = split(v, parts, ":")
+			if (t ~ /_server$/ && parts[n] ~ /^[0-9]+$/ &&
+			    parts[n] + 0 > 0 && parts[n] + 0 < 65536) {
+				print parts[n] + 0
+				exit
+			}
+		}
+	' "$LP_CFG"
+}
+
 load_prewarm_settings() {
 	PREWARM_ENABLED=1
 	PREWARM_PROTOCOL=udp
 	PREWARM_SERVER=127.0.0.1
-	PREWARM_PORT=5333
+	PREWARM_PORT=5335
+	PREWARM_LISTENER_PORT=""
+	PREWARM_PORT_MISMATCH=0
 	PREWARM_INTERVAL=3000
-	command -v uci >/dev/null 2>&1 || return 0
-	config_load oxidns
+	# Listener detection does not need uci, and must run before the uci guard:
+	# it is the fallback value when the uci port is unset.
+	PREWARM_LISTENER_PORT="$(detect_listener_port 2>/dev/null || true)"
+	if ! command -v uci >/dev/null 2>&1; then
+		if [ -n "$PREWARM_LISTENER_PORT" ] && [ "$PREWARM_PORT" != "$PREWARM_LISTENER_PORT" ]; then
+			PREWARM_PORT_MISMATCH=1
+		fi
+		return 0
+	fi
+	# No config_load here: that is a /lib/functions.sh helper, and an rpcd object
+	# script does not source it. Calling it aborted load_prewarm_settings with
+	# "config_load: not found" under `set -e`, so prewarm_read / prewarm_save
+	# returned an empty reply (HTTP 500 in LuCI) on every device. The uci reads
+	# below are the only consumers; the call added nothing.
 	PREWARM_ENABLED="$(uci -q get oxidns.prewarm.enabled 2>/dev/null || printf '1')"
 	PREWARM_PROTOCOL="$(uci -q get oxidns.prewarm.protocol 2>/dev/null || printf 'udp')"
 	PREWARM_SERVER="$(uci -q get oxidns.prewarm.server 2>/dev/null || printf '127.0.0.1')"
-	PREWARM_PORT="$(uci -q get oxidns.prewarm.port 2>/dev/null || printf '5333')"
+	# An unset port means "follow the listener" (the factory default is empty).
+	PREWARM_PORT="$(uci -q get oxidns.prewarm.port 2>/dev/null || true)"
+	[ -n "$PREWARM_PORT" ] || PREWARM_PORT="${PREWARM_LISTENER_PORT:-5335}"
 	PREWARM_INTERVAL="$(uci -q get oxidns.prewarm.interval 2>/dev/null || printf '3000')"
 	case "$PREWARM_ENABLED" in
 		0|1) ;;
@@ -4105,13 +4182,17 @@ load_prewarm_settings() {
 			;;
 	esac
 	case "$PREWARM_PORT" in
-		''|*[!0-9]*) PREWARM_PORT=5333 ;;
+		''|*[!0-9]*) PREWARM_PORT="${PREWARM_LISTENER_PORT:-5335}" ;;
 		*)
 			if [ "$PREWARM_PORT" -lt 1 ] || [ "$PREWARM_PORT" -gt 65535 ]; then
-				PREWARM_PORT=5333
+				PREWARM_PORT="${PREWARM_LISTENER_PORT:-5335}"
 			fi
 			;;
 	esac
+	[ -n "$PREWARM_PORT" ] || PREWARM_PORT=5335
+	if [ -n "$PREWARM_LISTENER_PORT" ] && [ "$PREWARM_PORT" != "$PREWARM_LISTENER_PORT" ]; then
+		PREWARM_PORT_MISMATCH=1
+	fi
 	case "$PREWARM_INTERVAL" in
 		''|*[!0-9]*) PREWARM_INTERVAL=3000 ;;
 		*)
@@ -4162,6 +4243,12 @@ emit_prewarm_read() {
 	json_string "$(lan_ipv4_address)"
 	printf ',"port":'
 	json_string "$PREWARM_PORT"
+	# The UI warns when the warm target is not the port the core listens on:
+	# that combination warms nothing and used to look successful.
+	printf ',"listener_port":'
+	json_string "$PREWARM_LISTENER_PORT"
+	printf ',"port_mismatch":'
+	json_bool "$PREWARM_PORT_MISMATCH"
 	printf ',"interval":'
 	json_string "$PREWARM_INTERVAL"
 	printf ',"content":'
@@ -5183,25 +5270,39 @@ credentials_valid_pass() {
 }
 
 credentials_random_secret() {
-	# Fall back through every source instead of locking onto the first tool
-	# that merely exists. A minimal firmware may ship an openssl binary whose
-	# `rand -base64` is unavailable, or no openssl/base64 at all; in both cases
-	# we still need a non-empty secret. `set -eu` is active, so every command
-	# substitution must be guarded with `|| true` before its output is tested.
+	# Ordered from an optional host tool down to the one path that is always
+	# available. A stock OpenWrt 25.12 image ships busybox WITHOUT the od and
+	# base64 applets and has no openssl binary, so the first three branches are
+	# all skipped there and the previous version returned an empty secret --
+	# every "Generate credentials" click failed with random_failed. The last
+	# branch needs only dd and tr, which are part of the base image.
 	crs=''
 	if command -v openssl >/dev/null 2>&1; then
-		crs="$(openssl rand -base64 24 2>/dev/null | tr -d '\n')" || true
+		crs="$(openssl rand -base64 32 2>/dev/null | tr -dc 'A-Za-z0-9')" || true
 		[ -n "$crs" ] || crs=''
 	fi
 	if [ -z "$crs" ] && command -v base64 >/dev/null 2>&1; then
-		crs="$(dd if=/dev/urandom bs=24 count=1 2>/dev/null | base64 2>/dev/null | tr -d '\n')" || true
+		crs="$(dd if=/dev/urandom bs=64 count=1 2>/dev/null | base64 2>/dev/null | tr -dc 'A-Za-z0-9')" || true
+		[ -n "$crs" ] || crs=''
+	fi
+	if [ -z "$crs" ] && command -v od >/dev/null 2>&1; then
+		crs="$(od -An -N32 -tx1 /dev/urandom 2>/dev/null | tr -dc '0-9a-f')" || true
 		[ -n "$crs" ] || crs=''
 	fi
 	if [ -z "$crs" ]; then
-		crs="$(od -An -N24 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | cut -c1-32)" || true
-		[ -n "$crs" ] || crs=''
+		# Busybox-only path. 96 random bytes yield roughly 23 base62 characters
+		# because tr drops everything that is not [A-Za-z0-9]; loop until 32
+		# characters are collected, with a bounded number of rounds so a broken
+		# /dev/urandom cannot spin forever.
+		crs_rounds=0
+		while [ "${#crs}" -lt 32 ] && [ "$crs_rounds" -lt 8 ]; do
+			# LC_ALL=C keeps tr byte-oriented; without it a UTF-8 locale makes
+			# some tr implementations abort on random bytes.
+			crs="$crs$(LC_ALL=C dd if=/dev/urandom bs=96 count=1 2>/dev/null | LC_ALL=C tr -dc 'A-Za-z0-9')"
+			crs_rounds=$((crs_rounds + 1))
+		done
 	fi
-	printf '%s' "$crs"
+	printf '%s' "$crs" | cut -c1-32
 }
 
 credentials_random_user() {

@@ -230,3 +230,45 @@ msgstr "当前仍在使用内置或弱口令，拒绝将 Lucky 管理后台暴�
 
 msgid "Are you sure you want to disable external (WAN) access to the Lucky admin panel?"
 msgstr "确定要关闭外网（WAN）访问 Lucky 管理后台吗？"
+
+msgid "Show password"
+msgstr "显示密码"
+
+msgid "Hide password"
+msgstr "隐藏密码"
+
+msgid "Generate random account"
+msgstr "随机生成账号"
+
+msgid "Generate random password"
+msgstr "随机生成密码"
+
+msgid "Random"
+msgstr "随机生成"
+
+msgid "First login: set credentials"
+msgstr "首次登录：设置账号密码"
+
+msgid "First login: set credentials now"
+msgstr "首次登录：请立即设置账号密码"
+
+msgid "First login: set your own admin account and password before using the Lucky admin panel. A random temporary credential has been installed, so the built-in 666/666 login no longer works. The temporary credential is stored root-only at /etc/lucky-initial-credentials."
+msgstr "首次登录：使用 Lucky 管理后台前，请先设置自己的管理员账号和密码。系统已安装一组随机临时凭据，内置的 666/666 已无法登录。临时凭据以仅 root 可读的方式保存在 /etc/lucky-initial-credentials。"
+
+msgid "Use the Random buttons to generate a strong pair, or enter your own. The eye buttons reveal a password while you check it. The built-in 666/666 default is never accepted here."
+msgstr "可以点击「随机生成」按钮生成强账号密码，也可以自行填写。小眼睛按钮可在核对时临时显示密码。此处永远不会接受内置的 666/666。"
+
+msgid "Account: at least 3 characters, not a well-known default. Password: at least 8 characters, mixed, not all digits and different from the account."
+msgstr "账号至少 3 个字符，且不能是常见默认账号；密码至少 8 个字符，需混合字符、不能全是数字，且不能与账号相同。"
+
+msgid "Lucky service action failed: "
+msgstr "Lucky 服务操作失败："
+
+msgid "Lucky service did not stop in time"
+msgstr "Lucky 服务未能及时停止"
+
+msgid "Cannot read Lucky configuration"
+msgstr "无法读取 Lucky 配置"
+
+msgid "Credentials were saved but the first-login marker could not be cleared."
+msgstr "凭据已保存，但首次登录标记未能清除。"

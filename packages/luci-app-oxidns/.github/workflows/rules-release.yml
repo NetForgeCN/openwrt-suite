@@ -118,6 +118,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+    outputs:
+      published: ${{ steps.decide.outputs.published }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -222,3 +224,81 @@ jobs:
           PUBLISHED: ${{ steps.decide.outputs.published }}
         run: |
           printf '\n- published: `%s`\n' "${PUBLISHED:-false}" >> "$GITHUB_STEP_SUMMARY"
+
+  # Keep the baseline shipped in the package in step with what was just
+  # published. This used to be a manual "copy the two lines from the job
+  # summary" step, and it was skipped for weeks: the firmware kept installing
+  # the 2026-11-24 baseline while five newer releases existed, so a fresh
+  # install started with stale ad/China lists and the device could only fix it
+  # after a one-time manual update. Now it cannot rot.
+  #
+  # [skip ci]: a mechanical pin bump must not trigger the firmware build, which
+  # is the expensive workflow on this repository.
+  pin:
+    name: Pin bundled baseline
+    needs: [build, publish]
+    if: needs.publish.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download baseline artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: rules-baseline
+          path: dist
+
+      - name: Point oxidns-rules-baseline/Makefile at the new release
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          hash="$(cat "dist/oxidns-rules-baseline-${VERSION}.tar.gz.sha256")"
+          [ "${#hash}" -eq 64 ] || { echo "sha256 must be 64 hex chars, got: $hash" >&2; exit 1; }
+          case "$hash" in
+            *[!0-9a-f]*) echo "sha256 is not lowercase hex: $hash" >&2; exit 1 ;;
+          esac
+          sed -i \
+            -e "s|^PKG_VERSION:=.*|PKG_VERSION:=${VERSION}|" \
+            -e "s|^PKG_HASH:=.*|PKG_HASH:=${hash}|" \
+            oxidns-rules-baseline/Makefile
+          grep -qx "PKG_VERSION:=${VERSION}" oxidns-rules-baseline/Makefile
+          grep -qx "PKG_HASH:=${hash}" oxidns-rules-baseline/Makefile
+
+      - name: Commit
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add oxidns-rules-baseline/Makefile
+          if git diff --cached --quiet; then
+            echo "baseline already pinned to ${VERSION}"
+            exit 0
+          fi
+          git commit -m "chore(rules): pin bundled baseline to ${VERSION} [skip ci]"
+          # A human push may land between checkout and push; rebase and retry
+          # instead of failing the daily run.
+          for attempt in 1 2 3; do
+            if git push; then
+              exit 0
+            fi
+            git pull --rebase -q origin main || true
+          done
+          echo "could not push the baseline pin after 3 attempts" >&2
+          exit 1
+
+      - name: Summary
+        if: always()
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          printf '\n- bundled baseline pinned to `%s`\n' "${VERSION:-unknown}" >> "$GITHUB_STEP_SUMMARY"

@@ -18,6 +18,21 @@ PREWARM_DIR="${PREWARM_DIR:-/etc/oxidns}"
 PREWARM_FILE="$PREWARM_DIR/prewarm.txt"
 PREWARM_DEFAULT_FILE="${PREWARM_DEFAULT_FILE:-/usr/share/oxidns/prewarm.default.txt}"
 AUTH_LIB="${OXIDNS_AUTH_LIB:-/usr/libexec/oxidns-auth}"
+# Same fail-closed defaults as luci.oxidns: a missing loader must leave the
+# service without API credentials (procd then starts it credential-less and
+# system_log/warm paths keep working) rather than aborting start_service on
+# "load_api_credentials: command not found".
+AUTH_FILE="${OXIDNS_AUTH_FILE:-/etc/oxidns/api-auth.env}"
+AUTH_FILE_PRESENT=0
+AUTH_FILE_SAFE=0
+AUTH_FILE_MODE=''
+API_USER=''
+API_PASS=''
+load_api_credentials() {
+	API_USER=''
+	API_PASS=''
+}
+ensure_api_credentials() { return 0; }
 [ -r "$AUTH_LIB" ] && . "$AUTH_LIB"
 # All rule files come from the baseline package / Rules page subscription
 # archive; there are no hand-maintained local policy lists.
@@ -94,6 +109,14 @@ load_oxidns_settings() {
 	# fallback only when the file provides no credentials at all, so existing
 	# installs keep working until the UI migration is run.
 	LEGACY_API_PASS="$API_PASS"
+	# Self-heal before the first procd env is built. A fresh sysupgrade, an
+	# interrupted first boot or a manual credential removal must never leave
+	# ${OXIDNS_API_USER}/${OXIDNS_API_PASS} unresolvable: generate a new pair
+	# when the file is absent/unsafe/incomplete, keep a complete valid pair.
+	if ! ensure_api_credentials; then
+		logger -t oxidns -p daemon.warn \
+			"could not auto-generate API credentials; OxiDNS will start without API auth" 2>/dev/null || true
+	fi
 	load_api_credentials
 	if [ -z "$API_USER" ] && [ -z "$API_PASS" ]; then
 		API_PASS="$LEGACY_API_PASS"

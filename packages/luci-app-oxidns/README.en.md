@@ -46,7 +46,16 @@ Tabs are rendered lazily on first activation, so the YAML editor never measures 
 
 1. Install the package as described in “Build and install”.
 2. Open the `Settings` tab under `Services -> OxiDNS -> Configuration`, click `Generate credentials` in `API credentials`, and copy them immediately. Credentials are written to `/etc/oxidns/api-auth.env` with mode `0600`, never to UCI. Use `Migrate UCI password` to move a legacy UCI password and clear it.
-3. In the `YAML config` tab of `Configuration`, adjust `config.yaml`, then click `Save & Restart`. Reference the credentials with `${OXIDNS_API_USER}` / `${OXIDNS_API_PASS}`.
+3. In the `YAML config` tab of `Configuration`, adjust `config.yaml`, then click `Save & Restart`. Reference the credentials with `${OXIDNS_API_USER}` / `${OXIDNS_API_PASS}`; use the same placeholder form for the username as for the password:
+   ```yaml
+   api:
+     http:
+       auth:
+         type: basic
+         username: "${OXIDNS_API_USER}"
+         password: "${OXIDNS_API_PASS}"
+   ```
+   If the credential file is missing, has unsafe permissions, or contains only one half of the pair, `/etc/init.d/oxidns` generates a fresh pair before starting the core. Read it back with `Settings -> API credentials -> View credentials`. A complete, safely permissioned pair is never overwritten.
 4. Open `Overview`, start the service and enable it at boot. `Diagnostics` links to the upstream probe and credential manager.
 5. Open the `Prewarm` tab under `Configuration`, make sure the target matches the listener in `config.yaml`, then click `Run now`.
 6. Open `Logs -> Upstream probe` to read every forward upstream from `config.yaml` and query it directly, showing answers, TTL, latency and why an upstream cannot be probed.
@@ -60,7 +69,7 @@ Prewarming walks the domain list and sends A and AAAA queries to the selected Ox
 | Item | Default |
 |---|---|
 | Enabled | yes |
-| Target | `udp://127.0.0.1:5333` |
+| Target | `udp://127.0.0.1:5335` (follows `listen` in `config.yaml`) |
 | Interval | 3000 seconds (~50 minutes) |
 | List | 75 bundled domains, editable in the page |
 | Concurrency | 4 |
@@ -81,7 +90,7 @@ Verify it:
 ```sh
 logread -t oxidns-prewarm              # per-pass results
 /usr/libexec/oxidns-prewarm --once     # run one pass manually
-dig @127.0.0.1 -p 5333 youtube.com A   # confirm the listener responds
+dig @127.0.0.1 -p 5335 youtube.com A   # confirm the listener responds (use the port from config.yaml)
 ```
 
 ## Rule baseline
@@ -116,7 +125,11 @@ make package/luci-app-oxidns/compile V=s
 
 Hard dependencies selected with the app: `oxidns-core`, `oxidns-rules-baseline`, `bind-dig` (provides `dig` for prewarming), `coreutils-stat` (provides `stat` for the API credential file mode check; stripped images still fall back to `ls -ld`), plus the LuCI/rpcd base `luci-base`, `rpcd`, `jsonfilter`, `uclient-fetch` and `ca-bundle`. Artifacts appear in `bin/packages/<arch>/`.
 
-On OpenWrt 25.12 and newer, LuCI requires every JS module factory to return a `baseclass.extend()` / `view.extend()` class constructor; `tabs.js` has been updated accordingly. The app does **not** require `openssl` or `base64`: random credentials fall back through `openssl rand -base64` → `base64` → BusyBox `od`/`tr`/`cut`, so a minimal busybox-only image still generates a valid 32-character password.
+On OpenWrt 25.12 and newer, LuCI requires every JS module factory to return a `baseclass.extend()` / `view.extend()` class constructor; every view and `parts/*` module does that (LuCI's `require` instantiates the class and hands the instance to the caller).
+
+**The 25.12 busybox has no `od` and no `base64` applet, and the image ships no `openssl` binary**, so the app depends on none of them: random credentials fall back through `openssl rand -base64` → `base64` → `od`, and when all three are absent a pure-busybox `dd if=/dev/urandom | tr -dc` loop collects 32 characters. The ELF header check for uploaded cores compares bytes with `dd | cmp` instead of parsing `od` output.
+
+**apk and `IPKG_INSTROOT`**: 25.12 installs with apk, which does not export `IPKG_INSTROOT` — it chroots into the target root and runs the script there. `postinst` / `postrm` therefore add a `[ -d /proc/1 ]` test so the image build does not rewrite `uci` config. `scripts/build-luci-package.sh` emits both `.ipk` (opkg) and `.apk` (apk); use whichever matches the firmware.
 
 Supported targets: x86_64, aarch64, i386 and ARM hard-float (cortex maps to armv7, others to armv6). Soft-float ARM cannot use the published hard-float (eabihf) core. Architectures without a published musl core (for example MIPS) cannot bake in a core through buildroot because `oxidns-core` is a hard dependency; use the quick-packaging path below without an embedded core and upload a suitable core from the `Core` page.
 

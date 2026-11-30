@@ -45,6 +45,12 @@ Two supported build paths must keep working:
 - `po/zh_Hans/oxidns.po`: Simplified Chinese translation.
 - `scripts/build-luci-package.sh`, `scripts/build-rules-baseline.sh`: packaging scripts.
 - `scripts/check.sh`, `scripts/integration-check.sh`, `scripts/release-check.sh`, `scripts/service-check.sh`: local validation entry points.
+- `scripts/runtime-check-2512.sh`: runs the shipped credential and core-upload code paths inside an
+  unpacked OpenWrt 25.12 rootfs using only that image's busybox applets, proving the od/base64/openssl
+  free implementations work on a stock image. Usage: `scripts/runtime-check-2512.sh <unpacked-rootfs>`,
+  or with no argument plus `OPENWRT_DIR=<build tree>` to locate the rootfs itself
+  (`staging_dir/target-*/root-*`, else `bin/targets/*/*/rootfs.tar.gz`). Exit code 2
+  means no rootfs was available, 1 means an assertion failed, 0 means it passed.
 - `.github/workflows/ci.yml`: pull-request/push checks; `.github/workflows/rules-release.yml`: baseline build and publish; `.github/workflows/release.yml`: version-tag packages.
 
 ## Common Validation
