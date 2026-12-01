@@ -267,7 +267,29 @@ if (modal) {
 
 	const btns = modal.querySelectorAll('.lucky-cred-control button');
 	check('random + eye buttons rendered', btns.length === 4, String(btns.length));
-	const genAccount = btns[0], genPw = btns[1], eye = btns[2], confirmEye = btns[3];
+	/* DOM order follows the rows: account, then the password row whose eye
+	 * toggle is the sibling right after the input, then the confirm row. */
+	const genAccount = btns[0], eye = btns[1], genPw = btns[2], confirmEye = btns[3];
+
+	check('eye toggle sits right after the password input', pwInput.nextElementSibling === eye,
+		pwInput.nextElementSibling && pwInput.nextElementSibling.tagName);
+	check('confirm eye sits right after its input', confirmInput.nextElementSibling === confirmEye,
+		confirmInput.nextElementSibling && confirmInput.nextElementSibling.tagName);
+
+	// The row has to be the stock LuCI password shape, not a lookalike: the
+	// theme styles .control-group and its `input + :not(input)` sibling, so a
+	// hand-rolled wrapper drifts (different border, different spacing) even
+	// when the button happens to sit in the right place.
+	const pwGroup = pwInput.closest('.control-group');
+	check('password row uses the LuCI control-group',
+		!!pwGroup && !!pwGroup.parentElement.classList.contains('lucky-cred-control'),
+		pwGroup && pwGroup.parentElement.className);
+	check('password input carries the stock cbi-input-password class',
+		/\bcbi-input-password\b/.test(pwInput.className), pwInput.className);
+	check('reveal button uses the stock cbi-button classes',
+		/\bcbi-button\b/.test(eye.className) && /\bcbi-button-neutral\b/.test(eye.className), eye.className);
+	check('reveal button is labelled for assistive tech',
+		eye.getAttribute('aria-label') === 'Reveal/hide password', eye.getAttribute('aria-label'));
 
 	genAccount.click();
 	check('random account is generated', /^adm[a-z0-9]{10}$/.test(accountInput.value), accountInput.value);
@@ -279,6 +301,11 @@ if (modal) {
 
 	eye.click();
 	check('eye reveals password', pwInput.type === 'text' && eye.getAttribute('aria-pressed') === 'true');
+	// A label that also flips ("Show password" -> "Hide password") fights the
+	// pressed state for screen readers; keep the label fixed and let
+	// aria-pressed carry the state, like the stock reveal button does.
+	check('reveal label stays fixed while revealed',
+		eye.getAttribute('aria-label') === 'Reveal/hide password', eye.getAttribute('aria-label'));
 	eye.click();
 	check('eye hides password again', pwInput.type === 'password' && eye.getAttribute('aria-pressed') === 'false');
 	confirmEye.click();

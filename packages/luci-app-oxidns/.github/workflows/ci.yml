@@ -31,6 +31,29 @@ jobs:
         with:
           node-version: '22'
 
+      # The DOM assertions run against the real LuCI client of the release we
+      # target, not a stub. The commit is pinned so an upstream LuCI change
+      # cannot turn this repository red on its own; refresh it together with
+      # the target release (branch openwrt-25.12).
+      - name: Fetch the LuCI client (openwrt-25.12)
+        run: |
+          set -euo pipefail
+          git init --quiet "$RUNNER_TEMP/luci"
+          git -C "$RUNNER_TEMP/luci" remote add origin https://github.com/openwrt/luci
+          git -C "$RUNNER_TEMP/luci" fetch --quiet --depth 1 origin \
+            a3a5e96149f527eebdb40e7ef50d7f78ce27e2f2
+          git -C "$RUNNER_TEMP/luci" checkout --quiet FETCH_HEAD
+          res="$RUNNER_TEMP/luci/modules/luci-base/htdocs/luci-static/resources"
+          test -f "$res/luci.js"
+          echo "LUCI_RES=$res" >> "$GITHUB_ENV"
+
+      - name: Install the jsdom harness
+        run: |
+          set -euo pipefail
+          npm install --quiet --no-save --no-audit --no-fund \
+            --prefix "$RUNNER_TEMP/jsdom" jsdom
+          ln -s "$RUNNER_TEMP/jsdom/node_modules" node_modules
+
       - name: Static checks
         run: scripts/check.sh
 

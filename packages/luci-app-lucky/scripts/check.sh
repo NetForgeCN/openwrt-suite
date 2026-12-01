@@ -19,6 +19,11 @@ has() {
 hasnt() {
 	if grep -q -- "$2" "$3"; then bad "$1"; else pass "$1"; fi
 }
+# Literal match: patterns containing regex metacharacters ([, ], *, .) would
+# otherwise match something else entirely under BRE.
+haslit() {
+	if grep -qF -- "$2" "$3"; then pass "$1"; else bad "$1"; fi
+}
 
 # 25.12 removed ucitrack completely; the old uci-defaults wrote into a
 # non-existent config and logged "Entry not found" on every boot.
@@ -35,6 +40,9 @@ has 'gate seeds random credentials' 'cmd_seed()' "$GATE"
 has 'gate clears the first-login marker' 'cmd_ack_first_login()' "$GATE"
 has 'gate tracks credential strength' 'state_strong()' "$GATE"
 has 'gate reports FirstLoginRequired' 'FirstLoginRequired' "$GATE"
+# 播种出来的明文密码只在用户换成自己的密码之前有意义，之后必须从 flash 上消失。
+haslit 'gate drops the seeded plaintext password once a real one is set' \
+	'rm -f "$INITIAL_CRED_FILE"' "$GATE"
 has 'gate surfaces the core error text' 'configuration directory is already in use' "$GATE"
 hasnt 'gate never calls od (absent in 25.12 busybox)' ' od ' "$GATE"
 has 'uci-defaults seeds credentials at first boot' 'lucky-gate seed' "$DEFAULTS"
@@ -43,7 +51,18 @@ has 'ACL allows ack-first-login' 'lucky-gate ack-first-login' "$ACL"
 hasnt 'ACL never exposes the seed command' 'lucky-gate seed' "$ACL"
 has 'view exposes first-login flag' 'FirstLoginRequired' "$VIEW"
 has 'view generates a password client-side' 'randomPassword()' "$VIEW"
-has 'view has an eye toggle' 'eyeToggle(' "$VIEW"
+# 密码行必须复用 LuCI 自带密码控件的结构：输入框 cbi-input-password 与显示按钮
+# 同处 .control-group（主题据此把按钮贴到框右边缘），附加动作 Random 排在后面。
+haslit 'password row wraps the input and reveal button in a control-group' \
+	"E('div', { 'class': 'control-group' }, [ input, reveal ]" "$VIEW"
+haslit 'password inputs use the stock cbi-input-password class' \
+	"'type': 'password', 'class': 'cbi-input-password'" "$VIEW"
+haslit 'reveal button keeps a fixed label and only flips aria-pressed' \
+	"'aria-pressed': 'false'," "$VIEW"
+haslit 'Random follows the reveal button in the password row' \
+	'passwordControlGroup(pwInput, [genPasswordBtn])' "$VIEW"
+hasnt 'view no longer ships its own eye icons' 'EYE_OPEN' "$VIEW"
+hasnt 'view no longer swaps the reveal label' "'Hide password'" "$VIEW"
 has 'view uses an aligned credential grid' 'lucky-cred-grid' "$VIEW"
 has 'view stops the service before writing' "return serviceAction('stop')" "$VIEW"
 has 'view waits for the config-dir lock' "\['wait-idle'" "$VIEW"
@@ -77,9 +96,22 @@ if [ -n "${LUCI_RES:-}" ] && command -v node >/dev/null 2>&1; then
 	rc=$?
 	case "$rc" in
 		0) pass 'luci-client-check.mjs' ;;
-		2) printf 'SKIP luci-client-check: jsdom or LUCI_RES missing\n' >&2 ;;
+		2)
+			# Exit 2 = jsdom or the LuCI tree is missing. Fine on a developer
+			# machine, never fine in CI (LUCI_REQUIRE=1), where the workflow
+			# installed both and a skip would only hide a broken harness.
+			if [ "${LUCI_REQUIRE:-0}" = 1 ]; then
+				bad 'luci-client-check.mjs (skipped, but LUCI_REQUIRE=1)'
+			else
+				printf 'SKIP luci-client-check: jsdom or LUCI_RES missing\n' >&2
+			fi
+			;;
 		*) bad 'luci-client-check.mjs' ;;
 	esac
+elif [ "${LUCI_REQUIRE:-0}" = 1 ]; then
+	bad 'luci-client-check.mjs (LUCI_RES unset or node missing, but LUCI_REQUIRE=1)'
+else
+	printf 'SKIP luci-client-check: LUCI_RES unset (export it to run the DOM assertions)\n' >&2
 fi
 
 printf '\n%s\n' "$([ "$fail" -eq 0 ] && echo 'all static checks passed' || echo 'static checks FAILED')"

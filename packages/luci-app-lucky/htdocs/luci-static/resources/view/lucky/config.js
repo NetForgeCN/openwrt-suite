@@ -101,12 +101,13 @@ var STYLE_CSS = [
 	'}',
 	'.lucky-cred-label { text-align: right; font-weight: 600; white-space: nowrap; }',
 	'.lucky-cred-control { display: flex; align-items: center; gap: 6px; min-width: 0; }',
+	/* 输入框和显示按钮在 .control-group 里，主题会给按钮贴右边；这一层要撑满格子。 */
+	'.lucky-cred-control .control-group { flex: 1 1 auto; min-width: 0; }',
 	'.lucky-cred-control input {',
 	'	flex: 1 1 auto; min-width: 0; width: auto; max-width: none;',
 	'	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;',
 	'}',
 	'.lucky-cred-btn { flex: 0 0 auto; min-width: 32px; padding: 4px 8px; line-height: 1.2; }',
-	'.lucky-cred-btn svg { width: 15px; height: 15px; display: block; fill: currentColor; }',
 	'.lucky-cred-hint { margin: 4px 0 8px; font-size: 12px; opacity: 0.8; line-height: 1.5; }',
 	'.lucky-cred-error { color: #e03131; margin: 8px 0; display: none; }'
 ].join('\n');
@@ -229,36 +230,34 @@ function randomPassword() {
 	return chars.join('');
 }
 
-var EYE_OPEN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5C7 5 3 9.5 2 12c1 2.5 5 7 10 7s9-4.5 10-7C21 9.5 17 5 12 5zm0 11a4 4 0 1 1 0-8 4 4 0 0 1 0 8zm0-1.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z"/></svg>';
-var EYE_CLOSED = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.3 2 2 3.3l4.2 4.2C4.7 8.7 3.2 10.4 2 12c1 2.5 5 7 10 7 1.7 0 3.3-.4 4.7-1.1l3.9 3.9 1.3-1.3L3.3 2zm8.7 14c-2.8 0-5-2.2-5-5 0-.8.2-1.5.5-2.2l7.7 7.7c-.8.3-1.5.5-2.2.5zm6.4-2.3-1.4-1.4c.3-.7.5-1.5.5-2.3 0-2.8-2.2-5-5-5-.8 0-1.6.2-2.3.5L8.9 5C10.2 4.4 11.6 4 13 4c5 0 9 4.5 10 7-.4 1-1.5 2.5-3 3.7z"/></svg>';
+/* 与 LuCI 自带密码控件（ui.Textfield 传 password:true）保持同一套 DOM：
+ * 输入框带 cbi-input-password（星号显示），显示按钮是 .control-group 的第二个
+ * 子节点，主题的 `.control-group > input + :not(input)` 会把它贴到输入框右边缘。
+ * 自己另造按钮（emoji / 两套 SVG 图标 + 独立边框）既脱离主题的尺寸与边框规则，
+ * 又要在图标、title、aria-label 之间来回同步，读屏语义容易自相矛盾。
+ * 因此文案固定为 Reveal/hide password，状态只用 aria-pressed 表达。 */
+function passwordControlGroup(input, extra) {
+	input.type = 'password';
 
-function svgIcon(html) {
-	var node = E('span');
-	node.innerHTML = html;
-	return node;
-}
+	if (input.classList)
+		input.classList.add('cbi-input-password');
 
-function eyeToggle(input) {
-	var btn = E('button', {
+	var reveal = E('button', {
 		'type': 'button',
-		'class': 'btn lucky-cred-btn',
-		'title': _('Show password'),
-		'aria-label': _('Show password'),
-		'aria-pressed': 'false'
-	}, [svgIcon(EYE_OPEN)]);
+		'class': 'cbi-button cbi-button-neutral',
+		'title': _('Reveal/hide password'),
+		'aria-label': _('Reveal/hide password'),
+		'aria-pressed': 'false',
+		'click': function(ev) {
+			ev.preventDefault();
+			var masked = (input.type === 'password');
+			input.type = masked ? 'text' : 'password';
+			this.setAttribute('aria-pressed', masked ? 'true' : 'false');
+			input.focus();
+		}
+	}, '∗');
 
-	btn.addEventListener('click', function(ev) {
-		ev.preventDefault();
-		var wasShown = (input.type === 'text');
-		input.type = wasShown ? 'password' : 'text';
-		btn.innerHTML = wasShown ? EYE_OPEN : EYE_CLOSED;
-		var label = wasShown ? _('Show password') : _('Hide password');
-		btn.title = label;
-		btn.setAttribute('aria-label', label);
-		btn.setAttribute('aria-pressed', wasShown ? 'false' : 'true');
-		input.focus();
-	});
-	return btn;
+	return E('div', { 'class': 'control-group' }, [ input, reveal ].concat(extra || []));
 }
 
 function queryLuckyData() {
@@ -604,11 +603,11 @@ return view.extend({
 				'placeholder': 'admxxxxxxxxxx', 'autocomplete': 'off', 'spellcheck': 'false'
 			});
 			var pwInput = E('input', {
-				'type': 'password', 'class': 'cbi-input-text', 'value': '',
+				'type': 'password', 'class': 'cbi-input-password', 'value': '',
 				'autocomplete': 'new-password', 'spellcheck': 'false'
 			});
 			var pwConfirmInput = E('input', {
-				'type': 'password', 'class': 'cbi-input-text', 'value': '',
+				'type': 'password', 'class': 'cbi-input-password', 'value': '',
 				'autocomplete': 'new-password', 'spellcheck': 'false'
 			});
 			var errEl = E('div', { 'class': 'lucky-cred-error', 'role': 'alert' });
@@ -641,10 +640,13 @@ return view.extend({
 			var grid = E('div', { 'class': 'lucky-cred-grid' }, [
 				E('div', { 'class': 'lucky-cred-label' }, _('Account')),
 				E('div', { 'class': 'lucky-cred-control' }, [accountInput, genAccountBtn]),
+				/* 显示按钮紧贴输入框，和 LuCI 自带密码控件（输入框后跟 ∗）一致；
+				 * Random 这类附加动作排在它之后，不能插在框和按钮之间。 */
 				E('div', { 'class': 'lucky-cred-label' }, _('New password')),
-				E('div', { 'class': 'lucky-cred-control' }, [pwInput, genPasswordBtn, eyeToggle(pwInput)]),
+				/* Random 排在 reveal 之后：附加动作不能插在输入框和显示按钮之间。 */
+				E('div', { 'class': 'lucky-cred-control' }, [ passwordControlGroup(pwInput, [genPasswordBtn]) ]),
 				E('div', { 'class': 'lucky-cred-label' }, _('Confirm password')),
-				E('div', { 'class': 'lucky-cred-control' }, [pwConfirmInput, eyeToggle(pwConfirmInput)])
+				E('div', { 'class': 'lucky-cred-control' }, [ passwordControlGroup(pwConfirmInput) ])
 			]);
 
 			var submit = function() {

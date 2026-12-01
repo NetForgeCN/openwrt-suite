@@ -15,6 +15,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # The syntax steps below are deliberately separate from check.sh: when one
+      # of them fails the log names the file, without the noise of the full
+      # suite.
       - name: Python syntax
         run: python3 -m py_compile scripts/*.py
 
@@ -29,3 +32,43 @@ jobs:
 
       - name: Bundle contract
         run: python3 scripts/verify-bundle.py
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+
+      # check.sh used to be a local-only entry point: this workflow ran the four
+      # steps above and nothing else, so none of its static assertions -- nor
+      # the jsdom test that drives the whole page against the real LuCI client --
+      # ever ran in CI. The client commit and the jsdom version are pinned in
+      # .github/luci-pin (same values as the other LuCI packages).
+      - name: Fetch the LuCI client (pinned)
+        run: |
+          set -euo pipefail
+          . .github/luci-pin
+          git init --quiet "$RUNNER_TEMP/luci"
+          git -C "$RUNNER_TEMP/luci" remote add origin https://github.com/openwrt/luci
+          git -C "$RUNNER_TEMP/luci" fetch --quiet --depth 1 origin "$LUCI_COMMIT"
+          git -C "$RUNNER_TEMP/luci" checkout --quiet FETCH_HEAD
+          res="$RUNNER_TEMP/luci/modules/luci-base/htdocs/luci-static/resources"
+          test -f "$res/luci.js"
+          test -f "$res/form.js"
+          test -f "$res/cbi.js"
+          echo "LUCI_RES=$res" >> "$GITHUB_ENV"
+
+      - name: Install the jsdom harness (pinned)
+        run: |
+          set -euo pipefail
+          . .github/luci-pin
+          npm install --quiet --no-save --no-audit --no-fund \
+            --prefix "$RUNNER_TEMP/jsdom" "jsdom@$JSDOM_VERSION"
+          # ESM only resolves packages from an ancestor node_modules; NODE_PATH
+          # is ignored. The workflow mirrors the documented local setup.
+          ln -s "$RUNNER_TEMP/jsdom/node_modules" node_modules
+
+      # LUCI_REQUIRE=1 turns "harness missing" into a failure: both steps above
+      # installed it, so exit 2 can only mean the setup broke. Without it a
+      # green run would not prove the 47 DOM assertions executed.
+      - name: Static checks
+        env:
+          LUCI_REQUIRE: '1'
+        run: sh scripts/check.sh

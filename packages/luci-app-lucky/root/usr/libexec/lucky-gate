@@ -208,6 +208,12 @@ cmd_set() {
 	case "$key" in
 		AdminAccount|AdminPassword) state_set "$dir" "$key" ;;
 	esac
+	# The seeded password is dead the moment a real one is installed; keeping a
+	# plaintext copy on flash after that is pure liability. The file only exists
+	# so the first-login dialog can be reopened *before* the user replaces it.
+	if [ "$key" = AdminPassword ]; then
+		rm -f "$INITIAL_CRED_FILE"
+	fi
 }
 
 # The core's -setconf starts its own host and needs the config-dir lock. Wait
@@ -228,6 +234,8 @@ cmd_ack_first_login() {
 	local dir="$1"
 	valid_confdir "$dir" || fail "invalid configdir: $dir"
 	rm -f "$(first_file "$dir")" || fail "cannot clear the first-login marker"
+	# Belt and braces: the credential write should already have dropped it.
+	rm -f "$INITIAL_CRED_FILE"
 }
 
 # Fresh installs must not inherit Lucky's built-in 666/666 account. Generate a

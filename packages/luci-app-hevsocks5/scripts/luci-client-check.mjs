@@ -304,6 +304,64 @@ check('status reads Running', label === 'Running', JSON.stringify(label));
 for (const id of [ 'username', 'password', 'port', 'listen_address', 'udp_port', 'mark', 'log_level' ])
 	check(`option ${id} rendered`, !!document.querySelector(`[data-name="${id}"]`));
 
+// The password option must go through the stock LuCI widget: form.Value with
+// password = true renders ui.Textfield, which masks the input and puts its
+// reveal button immediately after it inside .control-group. Asserting the DOM
+// shape (not just "a button exists") is what keeps a hand-rolled toggle from
+// creeping back outside the box.
+const pwInput = document.querySelector('[data-name="password"] input');
+check('password input is masked', !!pwInput && pwInput.type === 'password', pwInput && pwInput.type);
+
+const pwGroup = pwInput && pwInput.closest('.control-group');
+check('password field uses the LuCI control-group', !!pwGroup);
+
+if (pwGroup) {
+	const kids = Array.from(pwGroup.children);
+	check('reveal button follows the password input',
+		kids[0] === pwInput && /\bcbi-button-neutral\b/.test(kids[1] && kids[1].className),
+		kids.map(n => n.tagName + '.' + n.className).join(' | '));
+	check('reveal button is labelled for assistive tech',
+		kids[1] && kids[1].getAttribute('aria-label') === 'Reveal/hide password',
+		kids[1] && kids[1].getAttribute('aria-label'));
+
+	if (kids[1]) {
+		kids[1].click();
+		check('reveal button unmasks the input', pwInput.type === 'text', pwInput.type);
+		kids[1].click();
+		check('reveal button masks the input again', pwInput.type === 'password', pwInput.type);
+	}
+
+	// A text assertion alone would keep passing if the button were wired to a
+	// different input or stopped dispatching change: the value would never reach
+	// UCI and Save & Apply would silently keep the old password. Click it.
+	const genPw = kids[kids.length - 1];
+	check('generate button is the last child of the password row',
+		kids.length === 3 && genPw.tagName === 'BUTTON' && /Generate/.test(genPw.textContent || ''),
+		kids.map(n => n.tagName + '.' + n.className).join(' | '));
+
+	if (genPw && genPw.tagName === 'BUTTON') {
+		const userInput = document.querySelector('[data-name="username"] input');
+		let changed = 0;
+		const onChange = () => { changed++; };
+
+		ctlCalls.length = 0;
+		pwInput.addEventListener('change', onChange);
+		genPw.click();
+		for (let i = 0; i < 20 && changed === 0; i++) await sleep(100);
+		pwInput.removeEventListener('change', onChange);
+
+		check('generate fills the password input', pwInput.value === 'A'.repeat(24), pwInput.value);
+		check('generate leaves the username input alone',
+			!!userInput && userInput.value === 'user', userInput && userInput.value);
+		check('generate asks the server for a 24-character value',
+			ctlCalls.some(c => c[0] === '/usr/bin/hevsocks5-ctl' && c[1] === 'rand' && c[2] === '24'),
+			JSON.stringify(ctlCalls));
+		check('generated password is dispatched as change so it gets saved',
+			changed > 0, String(changed));
+		check('generated password stays masked', pwInput.type === 'password', pwInput.type);
+	}
+}
+
 const input = document.querySelector('[data-name="username"] input');
 check('option value loaded from uci', input && input.value === 'user', input && input.value);
 

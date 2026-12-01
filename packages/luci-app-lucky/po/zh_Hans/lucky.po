@@ -231,11 +231,8 @@ msgstr "当前仍在使用内置或弱口令，拒绝将 Lucky 管理后台暴�
 msgid "Are you sure you want to disable external (WAN) access to the Lucky admin panel?"
 msgstr "确定要关闭外网（WAN）访问 Lucky 管理后台吗？"
 
-msgid "Show password"
-msgstr "显示密码"
-
-msgid "Hide password"
-msgstr "隐藏密码"
+msgid "Reveal/hide password"
+msgstr "显示/隐藏密码"
 
 msgid "Generate random account"
 msgstr "随机生成账号"

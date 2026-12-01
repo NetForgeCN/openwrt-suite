@@ -59,11 +59,13 @@ scripts/bump-version.py
 1. 从 `/dev/urandom` 生成随机账号（`adm` + 10 位）和 24 位强密码（含大小写、数字、符号）；
 2. 用内核 `-setconf` 写入配置目录——此时守护进程尚未启动，不会撞目录锁；
 3. 写 root-only 状态文件并落下 `.first-login-required` 标记；
-4. 初始密码另存一份到 `/etc/lucky-initial-credentials`（0600），供忘记时恢复。
+4. 初始密码另存一份到 `/etc/lucky-initial-credentials`（0600），供设置对话框被关掉后重新打开时取回；用户一旦写入自己的 `AdminPassword`（或 `ack-first-login` 成功），这份明文立即删除——播种密码在那之后已经作废，留在 flash 上只剩风险。
 
-随机密码只用于**过渡**。LuCI 页面检测到 `FirstLoginRequired` 会自动弹出设置密码对话框，要求改成自己的账号密码；保存成功后 `ack-first-login` 清掉标记。对话框提供账号/密码「随机生成」按钮和每个密码框的小眼睛（显示/隐藏），账号、密码、确认密码三行左对齐、输入框等宽。已装机器的升级同样会重新播种一次（若状态文件存在则幂等跳过）。
+随机密码只用于**过渡**。LuCI 页面检测到 `FirstLoginRequired` 会自动弹出设置密码对话框，要求改成自己的账号密码；保存成功后 `ack-first-login` 清掉标记。对话框提供账号/密码「随机生成」按钮；每个密码框都套用 LuCI 自带密码控件的结构（`cbi-input-password` + `.control-group` + `∗` 显示按钮），账号、密码、确认密码三行左对齐、输入框等宽。已装机器的升级同样会重新播种一次（若状态文件存在则幂等跳过）。
 
 配置写入还有一处 25.12 特有坑：Lucky 的 `-setconf` 会启动自己的 host 并独占配置目录，守护进程在跑时直接调用会报 `configuration directory is already in use by another Lucky process ... context deadline exceeded`。因此 LuCI 的所有配置写入**无条件**走「`stop` → `lucky-gate wait-idle`（最多等 30 秒且要求进程真的退出）→ 写入 → `start`」，不依赖 `service.list` 的运行状态判断（它会滞后或漏报实例，一旦误判就会直接撞锁）；`lucky.init` 本身尊重 UCI 的 `enabled=0`，所以服务原本停止时多调一次 `start` 也不会把它拉起来。失败时兜底把服务拉回来。25.12 已删除 `ucitrack`，uci-defaults 不再写不存在的 `ucitrack` 配置；重载走 `lucky.init` 里 `procd_add_reload_trigger`。
+
+凭据通道还有一处**内核侧无法回避**的限制：Lucky 内核只提供 `-setconf -key K -value V`，没有从 stdin 或文件读值的开关（3.8.1 的 x86_64 二进制经 UPX 加壳，参数无法静态枚举，只能用实测到的这几个）。因此写入密码时明文会短暂出现在两个 root 进程的 argv 里：`/usr/libexec/lucky-gate set AdminPassword …` 和 `lucky -setconf … -value …`。窗口就是一次调用的时长，但任何能在本机读到 `/proc/<pid>/cmdline` 的用户都可能撞见。OpenWrt 默认只有 root 能登录 shell，实际风险面很小；如果确实给过别人非 root 账号，请注意这一点。更彻底的做法是绕过 CLI 直接写内核配置文件，但那要先逆清它的序列化方式并在真机上验证，目前不做。
 
 
 ## 全功能审查（r4 顺带修掉的问题）
@@ -120,16 +122,18 @@ python3 scripts/verify-bundle.py     # 静态检查：pin / hash / +lucky / 零�
 python3 scripts/bump-version.py      # 手动检查官网最新版（已是最新则不动）
 ```
 
-前端回归用真实 25.12 LuCI 客户端（jsdom，只伪造 ubus 传输）驱动整页：
+前端回归用真实 25.12 LuCI 客户端（jsdom，只伪造 ubus 传输）驱动整页，47 条断言：
 
 ```bash
 npm install --prefix /tmp/luci-check jsdom
 LUCI_RES=/path/to/openwrt/feeds/luci/modules/luci-base/htdocs/luci-static/resources \
   node scripts/luci-client-check.mjs
-# jsdom 若不在 Node 解析路径里：ln -s /tmp/luci-check/node_modules scripts/node_modules
+# jsdom 若不在 Node 解析路径里：ln -s /tmp/luci-check/node_modules node_modules
 ```
 
-`--sabotage` 会还原「不先停服务就写配置」的旧顺序，用来证明测试不是空转：40/40 变 30/41。
+`--sabotage` 会还原「不先停服务就写配置」的旧顺序，用来证明测试不是空转：47/47 变 37/48。
+
+CI（`.github/workflows/verify.yml`）现在也跑这套：先按 `.github/luci-pin` 里钉住的 commit 浅取目标 LuCI 客户端、装同文件钉住版本的 jsdom，再以 `LUCI_REQUIRE=1` 调 `sh scripts/check.sh`。此前这个 workflow 只做四个语法/契约步骤，`check.sh` 从未在 CI 里执行过，等于静态断言和整页 DOM 断言都只有本地跑。`LUCI_REQUIRE=1` 的作用是把"缺 jsdom / 缺 LuCI 树"（脚本 exit 2）从跳过升级为失败——本地不设它，没有 jsdom 的机器照样能跑；CI 里既然装好了，跳过只可能是环境坏了。升级目标 OpenWrt 版本时改 `.github/luci-pin` 一处即可（与 hevsocks5、oxidns 共用同一个 LuCI commit）。
 
 编译后确认核心真的在固件里：
 

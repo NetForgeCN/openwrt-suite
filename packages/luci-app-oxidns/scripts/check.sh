@@ -156,6 +156,45 @@ grep -q 'auth_write_file()' root/usr/libexec/oxidns-auth
 grep -q 'ensure_api_credentials' root/etc/init.d/oxidns
 grep -q 'uci -q delete "$UCI_PACKAGE.$UCI_SECTION.api_pass"' root/usr/libexec/rpcd/luci.oxidns
 grep -q 'api-credentials' htdocs/luci-static/resources/view/oxidns/parts/settings.js
+# [Credential UI] 密码框必须按 LuCI 自带控件渲染：cbi-input-password 星号 +
+# .control-group 里的显示按钮紧随输入框。之前生成/查看凭据用的是明文 input，
+# 一次性密码直接以光文出现在弹窗里。
+SETTINGS=htdocs/luci-static/resources/view/oxidns/parts/settings.js
+grep -q 'function passwordField(input)' "$SETTINGS"
+grep -q 'cbi-input-password' "$SETTINGS"
+grep -q 'cbi-button cbi-button-neutral' "$SETTINGS"
+grep -A1 "passwordField(E('input', {" "$SETTINGS" | grep -q 'oxidns-generated-password'
+grep -A1 "passwordField(E('input', {" "$SETTINGS" | grep -q 'oxidns-revealed-password'
+# 上面这些只能证明函数名和类名还在：输入框可能仍是 type=text，显示按钮可能落在
+# .control-group 外面，保存后 proxy 可能被改回明文。用真实 LuCI 客户端渲染面板、
+# 打开两个凭据弹窗并真的点按钮，断言运行时 DOM。退出码 2 表示缺 jsdom/LUCI_RES，
+# 不能被当成通过。
+if [ -n "${LUCI_RES:-}" ] && command -v node >/dev/null 2>&1; then
+	rc=0
+	node scripts/luci-client-check.mjs || rc=$?
+	case "$rc" in
+		0) echo "ok   node scripts/luci-client-check.mjs" ;;
+		2) echo "SKIP luci-client-check: jsdom or LUCI_RES missing" >&2 ;;
+		*) echo "FAIL node scripts/luci-client-check.mjs" >&2; exit 1 ;;
+	esac
+else
+	echo "skip luci-client-check (export LUCI_RES=... to run it against a real LuCI tree)"
+fi
+# 上面这些只能证明函数名和类名还在：输入框可能仍是 type=text，显示按钮可能落在
+# .control-group 外面，保存后 proxy 可能被改回明文。用真实 LuCI 客户端渲染面板、
+# 打开两个凭据弹窗并真的点按钮，断言运行时 DOM。退出码 2 表示缺 jsdom/LUCI_RES，
+# 不能被当成通过。
+if [ -n "${LUCI_RES:-}" ] && command -v node >/dev/null 2>&1; then
+	rc=0
+	node scripts/luci-client-check.mjs || rc=$?
+	case "$rc" in
+		0) echo "ok   node scripts/luci-client-check.mjs" ;;
+		2) echo "SKIP luci-client-check: jsdom or LUCI_RES missing" >&2 ;;
+		*) echo "FAIL node scripts/luci-client-check.mjs" >&2; exit 1 ;;
+	esac
+else
+	echo "skip luci-client-check (export LUCI_RES=... to run it against a real LuCI tree)"
+fi
 grep -q '"credentials_status"' root/usr/share/rpcd/acl.d/luci-app-oxidns.json
 grep -q '"credentials_set"' root/usr/share/rpcd/acl.d/luci-app-oxidns.json
 # [Upstream probe] keep parser, RPC, ACL and both UI entry points wired.
@@ -417,6 +456,17 @@ if ! awk '/^start_service\(\) \{/{f=1} f{print} f&&/^}/{exit}' \
 	echo "start_service() must call heal_prewarm_section_id" >&2
 	exit 1
 fi
+# The core's own updater unpacks into ./webui under its working directory, but
+# the API serves /usr/share/oxidns/webui. start_service must link the two, or an
+# in-app upgrade writes a tree nothing serves and the page stays stale
+# (upstream f37dbbd). Removing the core must drop that link again.
+grep -q 'prepare_webui_upgrade_path' root/etc/init.d/oxidns
+if ! awk '/^start_service\(\) \{/{f=1} f{print} f&&/^}/{exit}' \
+	root/etc/init.d/oxidns | grep -q 'prepare_webui_upgrade_path'; then
+	echo "start_service() must call prepare_webui_upgrade_path" >&2
+	exit 1
+fi
+grep -q 'UPGRADE_WEBUI_PATH' root/usr/libexec/rpcd/luci.oxidns
 # Regression guard: rpcd's prewarm reader must use the corrected section ID,
 # not the legacy 'main' one that shadowed the settings section.
 if ! awk '/^load_prewarm_settings\(\) \{/{f=1} f{print} f&&/^}/{exit}' \
