@@ -3436,28 +3436,24 @@ emit_core_remove() {
 # ---------------------------------------------------------------------------
 # Rule subscriptions
 #
-# The five files below are read by file-backed providers during plugin
-# initialisation. domain_set/adguard_rule abort the whole process when a file
-# is missing or contains an unparsable line, so every update is staged and
-# validated before it replaces the live directory, and the previous set is
-# kept as a rollback target.
+# The two files below are read by file-backed providers during plugin
+# initialisation. The three standalone ad domain lists (anti-ad / AdRules /
+# neoDevHost) were removed: the geosite category-ads-all dat already merges
+# those sources, so loading them again only cost memory and trie lookups.
+# domain_set/adguard_rule abort the whole process when a file is missing or
+# contains an unparsable line, so every update is staged and validated before
+# it replaces the live directory, and the previous set is kept as rollback.
 # ---------------------------------------------------------------------------
 
 rules_files() {
 	printf '%s\n' \
 		adguard-hostlist.txt \
-		anti-ad-domains.txt \
-		adrules-domains.txt \
-		neodevhost-domains.txt \
 		cn-domains.txt
 }
 
 rules_min_lines() {
 	case "$1" in
 		adguard-hostlist.txt) printf '50000' ;;
-		anti-ad-domains.txt) printf '50000' ;;
-		adrules-domains.txt) printf '100000' ;;
-		neodevhost-domains.txt) printf '100000' ;;
 		cn-domains.txt) printf '50000' ;;
 		*) printf '1000' ;;
 	esac
@@ -5466,7 +5462,14 @@ emit_credentials_clear() {
 # ===== Upstream DNS probe =====
 config_upstreams() {
 	[ -r "$CONFIG_PATH" ] || return 1
+	# Each entry under `upstreams:` may open with any of its keys. The
+	# documented form for a named upstream is `- tag: ...` followed by
+	# `addr:`, and the earlier parser only recognised `- addr:` -- so every
+	# named upstream (the whole CN/abroad groups) was dropped and the probe
+	# listed just the untagged leftovers such as forward_internal, i.e. the
+	# LAN resolver. Track the dash indent instead of the first key.
 	awk '
+	function indent(s,   i) { i = 0; while (substr(s, i + 1, 1) == " ") i++; return i }
 	function clean(s) {
 		sub(/^[[:space:]]*(-[[:space:]]*)?(addr:|bootstrap:|tag:|type:)[[:space:]]*/, "", s)
 		sub(/[[:space:]]*(#.*)?$/, "", s)
@@ -5474,23 +5477,53 @@ config_upstreams() {
 		gsub(/^\047/, "", s); gsub(/\047$/, "", s)
 		return s
 	}
+	# Value of `key:` on one line, for `- key: v`, quoted values and flow
+	# style ("- { tag: x, addr: y }"). A bare index() would also match
+	# `dial_addr:`, hence the leading boundary.
+	function kv(s, key,   v) {
+		if (!match(s, "(^|[^A-Za-z0-9_-])" key ":")) return ""
+		v = substr(s, RSTART + RLENGTH)
+		sub(/[[:space:]]*[,}].*$/, "", v)
+		sub(/^[[:space:]]+/, "", v)
+		return clean(v)
+	}
 	/^[^[:space:]#][^:]*:/ {
-		top = $0; sub(/:.*/, "", top); second = "";
-		tag = ""; type = ""; in_args = 0; in_up = 0; cur = 0; next
+		top = $0; sub(/:.*/, "", top)
+		tag = ""; in_args = 0; in_up = 0; cur = 0; pin = -1; uin = -1
+		next
 	}
 	top != "plugins" { next }
-	/^[[:space:]]*-[[:space:]]+tag:/ { tag = clean($0); type = ""; in_args = 0; in_up = 0; cur = 0; next }
-	/^[[:space:]]+type:/ { type = clean($0); next }
-	/^[[:space:]]+args:/ { in_args = 1; next }
-	in_args && /^[[:space:]]+upstreams:/ { in_up = 1; next }
-	in_up && /^[[:space:]]*-[[:space:]]*addr:/ {
-		n++; tags[n] = tag; addrs[n] = clean($0); boots[n] = ""; cur = n; next
+	/^[[:space:]]*#/ { next }
+	/^[[:space:]]*-([[:space:]]|$)/ {
+		ind = indent($0)
+		if (in_up && (uin < 0 || ind >= uin)) {
+			if (uin < 0) uin = ind
+			n++; cur = n; ptag[n] = tag; utag[n] = ""
+			addrs[n] = ""; boots[n] = ""
+			utag[cur] = kv($0, "tag")
+			addrs[cur] = kv($0, "addr")
+			boots[cur] = kv($0, "bootstrap")
+			next
+		}
+		# Anything at the plugin indent starts a new plugin; deeper dashes
+		# belong to its args (sequence steps, file lists, ...).
+		tag = kv($0, "tag"); in_args = 0; in_up = 0; cur = 0
+		pin = ind; uin = -1
+		next
 	}
-	in_up && cur > 0 && /^[[:space:]]+bootstrap:/ { boots[cur] = clean($0) }
+	in_up && cur > 0 {
+		if (match($0, /^[[:space:]]*addr:/)) { addrs[cur] = kv($0, "addr"); next }
+		if (match($0, /^[[:space:]]*bootstrap:/)) { boots[cur] = kv($0, "bootstrap"); next }
+		if (match($0, /^[[:space:]]*tag:/)) { utag[cur] = kv($0, "tag"); next }
+		next
+	}
+	/^[[:space:]]*args:/ { in_args = 1; next }
+	in_args && /^[[:space:]]*upstreams:/ { in_up = 1; uin = -1; next }
 	END {
 		for (i = 1; i <= n; i++)
 			if (addrs[i] != "")
-				print tags[i] "\t" addrs[i] "\t" boots[i]
+				print ((utag[i] != "") ? ptag[i] "/" utag[i] : ptag[i]) \
+					"\t" addrs[i] "\t" boots[i]
 	}
 	' "$CONFIG_PATH"
 }
@@ -5503,6 +5536,8 @@ parse_upstream_addr() {
 		tls://*) pa_scheme="tls"; pa_rest="${pa_addr#tls://}" ;;
 		http://*) pa_scheme="http"; pa_rest="${pa_addr#http://}" ;;
 		https://*) pa_scheme="https"; pa_rest="${pa_addr#https://}" ;;
+		quic://*) pa_scheme="quic"; pa_rest="${pa_addr#quic://}" ;;
+		h3://*) pa_scheme="h3"; pa_rest="${pa_addr#h3://}" ;;
 		socks5://*) pa_scheme="socks5"; pa_rest="${pa_addr#socks5://}" ;;
 		socks5h://*) pa_scheme="socks5"; pa_rest="${pa_addr#socks5h://}" ;;
 		*) pa_scheme="udp"; pa_rest="$pa_addr" ;;

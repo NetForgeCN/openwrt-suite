@@ -1,8 +1,11 @@
 name: rules-baseline
 
-# Rebuilds the bundled OxiDNS rule baseline from five upstream projects and
-# publishes it as a release asset (tag rules-vYYYY.MM.DD[.HHMM]) of this
-# repository.
+# Rebuilds the bundled OxiDNS rule baseline from two upstream sources (the
+# AdGuard HostlistsRegistry filter and dnsmasq-china-list) and publishes it as a
+# release asset (tag rules-vYYYY.MM.DD[.HHMM]) of this repository. The three
+# standalone ad lists (anti-AD / AdRules / neoDevHost) were dropped in r21: the
+# self-hosted geosite category-ads-all already merges those sources, so serving
+# them again only cost memory and trie lookups per query.
 #
 # The device side (LuCI "Rules" page) only ever talks to this repository's
 # releases, so jsDelivr/GitHub availability of the upstream projects no longer
