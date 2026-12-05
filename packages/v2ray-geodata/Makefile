@@ -40,11 +40,11 @@ endef
 
 # 不用 latest：latest 可能指向只含备份资产的 release导致 404；哈希也不再从同源现取
 # 以下五项由 patches/geodata.sh 从仓库根 geodata.pin 注入，请勿在此手动修改
-GEODATA_TAG:=202612031152
+GEODATA_TAG:=202612040728
 GEOIP_SHA256:=00e3003d790c8e28cc5a177d296226dc0f630c296382abd00e6222064ecdc5a0
-GEOSITE_SHA256:=426aa1e804eaec0cc5de849f8fcd9fa79a03ce4a153b14ef5cada318edf57897
-GEOIP_URL:=https://github.com/NetForgeCN/v2ray-rules-dat/releases/download/202612031152/geoip.dat
-GEOSITE_URL:=https://github.com/NetForgeCN/v2ray-rules-dat/releases/download/202612031152/geosite.dat
+GEOSITE_SHA256:=28656ba607624c8884abd544e6bb7f32f4097a042adca294f4075c3b3620d2f2
+GEOIP_URL:=https://github.com/NetForgeCN/v2ray-rules-dat/releases/download/202612040728/geoip.dat
+GEOSITE_URL:=https://github.com/NetForgeCN/v2ray-rules-dat/releases/download/202612040728/geosite.dat
 
 
 # 下载/校验逻辑已抽到 fetch-geodata.sh：Build/Compile 里的内联 shell 在
