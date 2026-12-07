@@ -1,6 +1,6 @@
 # v2ray-geodata 规则数据的唯一真源。
 # 由 .github/workflows/bump-geodata.yml 每日从 NetForgeCN/v2ray-rules-dat
 # 的 latest release 校验后自动更新；patches/geodata.sh 从这里读取并注入 Makefile。
-TAG=202612050435
+TAG=202612060254
 GEOIP_SHA256=00e3003d790c8e28cc5a177d296226dc0f630c296382abd00e6222064ecdc5a0
-GEOSITE_SHA256=d3f449b706e0103ca51a024e3dfc8df3b8c662ebe40c7a22697c23290930eea7
+GEOSITE_SHA256=bb5049fdad17cd9761070de28dc39eb320cacea4c8c70013a6441e77c9720883
