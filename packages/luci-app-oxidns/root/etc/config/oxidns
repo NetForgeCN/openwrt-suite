@@ -17,12 +17,9 @@ config settings 'main'
 	# luci-app-oxidns-core-upload. Restart remains the only intended execution
 	# path; uploaded binaries are never executed during validation/reporting.
 	option allow_core_upload '0'
-	# G1: firmware-pinned SHA256 digests for geoip.dat / geosite.dat live in
-	# /usr/share/oxidns/runtime-pins.json and are always enforced for the
-	# default release-tag URL. These UCI values only apply to a CUSTOM URL and
-	# must be 64-hex digests there; an unpinned custom URL fails closed.
-	option geoip_sha256 ''
-	option geosite_sha256 ''
+	# Geo data is fetched by the core's download executor configured in
+	# config.yaml (releases/latest pointers, no SHA-256 pin) and refreshed
+	# by a cron job. There is no Geo UCI section or LuCI page any more.
 
 # Section ID must be 'prewarm', not 'main': rpcd/init.d read these via
 # `uci get oxidns.prewarm.*`. Reusing the 'main' ID collides with the

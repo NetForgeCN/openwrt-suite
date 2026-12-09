@@ -118,6 +118,46 @@ var callSwitchDashboardApi = rpc.declare({
 	expect: { }
 });
 
+var callGetHonkLayout = rpc.declare({
+	object: 'luci.daeuniverse',
+	method: 'get_honk_layout',
+	expect: { }
+});
+
+var callConvertHonkLayout = rpc.declare({
+	object: 'luci.daeuniverse',
+	method: 'convert_honk_layout',
+	params: [ 'mode' ],
+	expect: { }
+});
+
+var honkLayout = null;
+var honkLayoutRequest = null;
+
+function loadHonkLayout() {
+	if (honkLayoutRequest) return honkLayoutRequest;
+	honkLayout = null;
+	honkLayoutRequest = callGetHonkLayout().then(function(resp) {
+		if (!resp || resp.supported !== true) {
+			honkLayout = { supported: false, message: (resp && resp.message) || _('Configuration layout conversion is unavailable.') };
+		} else if ([ 'merged', 'split', 'mixed' ].indexOf(resp.layout) === -1) {
+			honkLayout = { supported: false, message: _('Invalid configuration layout response.') };
+		} else {
+			honkLayout = resp;
+		}
+		return honkLayout;
+	}).catch(function(err) {
+		honkLayout = { supported: false, message: _('Failed to read configuration layout:') + ' ' + (err.message || err) };
+		return honkLayout;
+	}).finally(function() { honkLayoutRequest = null; });
+	return honkLayoutRequest;
+}
+
+function hasMergedHonkLayout() {
+	return getConfiguredCore() === 'honk' && honkLayout &&
+		honkLayout.supported === true && honkLayout.layout === 'merged';
+}
+
 function settingsSection() {
 	var sections = uci.sections('daeuniverse', 'daeuniverse') || [];
 	return sections[0] || {};
@@ -237,7 +277,7 @@ function triggerDashboardDownload(url, type, logBox, progressWrap, onFinish) {
 	progressWrap.style.display = 'block';
 	logBox.innerText = _('Initializing download task...\n');
 
-	var ticks = 0, stale = 0, lastStatus = '', lastLog = '', pollFn = null;
+	var ticks = 0, stale = 0, idleTicks = 0, lastStatus = '', lastLog = '', pollFn = null;
 	var statusError = false, logBeforeError = '';
 
 	if (activeDownloadCancel)
@@ -311,6 +351,8 @@ function triggerDashboardDownload(url, type, logBox, progressWrap, onFinish) {
 					logBox.scrollTop = logBox.scrollHeight;
 				}
 
+				idleTicks = (sResp.status === 'IDLE') ? idleTicks + 1 : 0;
+
 				if (sResp.status === 'SUCCESS') {
 					stop();
 					logBox.scrollTop = logBox.scrollHeight;
@@ -318,6 +360,8 @@ function triggerDashboardDownload(url, type, logBox, progressWrap, onFinish) {
 						onFinish(true);
 				} else if (sResp.status === 'FAILED') {
 					fail(null);
+				} else if (idleTicks >= 5) {
+					fail(_('Download task did not start. Check the system log.'));
 				} else if (stale > DOWNLOAD_STALE_TICKS) {
 					fail(_('Download task stopped reporting progress.'));
 				}
@@ -350,6 +394,7 @@ function bindConfigSave(m, core) {
 	m._configDirty = false;
 	var save = m.save;
 	m.save = function(callback, silent) {
+		m._pendingConfig = {};
 		return save.call(this, function() {
 			return Promise.resolve().then(function() {
 				return callback ? callback() : null;
@@ -391,6 +436,9 @@ function configFileOption(m, o, path, onChange) {
 		m._configDirty = true;
 		if (onChange) onChange();
 	};
+	o.remove = function(section_id) {
+		return this.write(section_id, '');
+	};
 }
 
 function bindCodeMirrorToMap(m, onSaveCallback) {
@@ -402,7 +450,9 @@ function initCodeMirror(textarea, onSaveCallback) {
 }
 
 function renderHiddenPage(title, reason) {
-	var hint = (reason === 'advanced')
+	var hint = (reason === 'layout')
+		? _('This configuration is merged. Edit it in Global Settings, or split the configuration to use this page.')
+		: (reason === 'advanced')
 		? _('This page belongs to the advanced mode. Enable Advanced Settings in the global settings to use it.')
 		: _('This page belongs to a web dashboard. Select one in the global settings to use it.');
 
@@ -433,6 +483,7 @@ function createConfigFileView(filesOrPath, mapTitle, mapDesc, fieldTitle, succes
 		load: function() {
 			return uci.load('daeuniverse').then(function() {
 				initialCore = getConfiguredCore();
+				return initialCore === 'honk' ? loadHonkLayout() : null;
 			});
 		},
 
@@ -508,7 +559,7 @@ function getHiddenTabs() {
 	var settings = daeSettings();
 	var hidden = [];
 
-	if (settings.advanced !== '1')
+	if (settings.advanced !== '1' || hasMergedHonkLayout())
 		hidden = hidden.concat(ADVANCED_TABS);
 
 	if (settings.dashboard === 'none')
@@ -522,6 +573,9 @@ function hiddenTabReason(tab) {
 
 	if (tab && ADVANCED_TABS.indexOf(tab) !== -1 && settings.advanced !== '1')
 		return 'advanced';
+
+	if (tab && ADVANCED_TABS.indexOf(tab) !== -1 && hasMergedHonkLayout())
+		return 'layout';
 
 	if (tab === 'api' && settings.dashboard === 'none')
 		return 'dashboard';
@@ -625,6 +679,8 @@ function watchLateLinks() {
 
 function applyTabVisibility() {
 	return uci.load('daeuniverse').then(function() {
+		return getConfiguredCore() === 'honk' ? loadHonkLayout() : null;
+	}).then(function() {
 		var hidden = getHiddenTabs();
 
 		hideTabLinks(hidden);
@@ -704,6 +760,8 @@ function renderStatusHeader() {
 editor.preloadCodeMirror();
 
 return baseclass.extend({
+	loadHonkLayout: loadHonkLayout,
+	callConvertHonkLayout: callConvertHonkLayout,
 	applyTabVisibility: applyTabVisibility,
 	refreshTabVisibility: refreshTabVisibility,
 	callStatus: callStatus,

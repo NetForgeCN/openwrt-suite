@@ -2,7 +2,7 @@
 
 [English](./README.en.md)
 
-一个面向 OpenWrt 的 OxiDNS 管理插件。安装后，LuCI 的 `Services -> OxiDNS` 提供内核、配置、服务、日志、规则和预热的完整管理界面。
+一个面向 OpenWrt 的 OxiDNS 管理插件。安装后，LuCI 的 `Services -> OxiDNS` 提供内核、配置、服务、日志和预热的完整管理界面。Geo 数据由核心自己下载，不再有对应页面。
 
 它在 [svenshi/luci-app-oxidns](https://github.com/svenshi/luci-app-oxidns) 的框架之上，补齐了“**装好即用、升级不丢、常用域名提前解析**”的能力。基于 GPL-3.0-or-later 发布。
 
@@ -11,14 +11,14 @@
 | 能力 | 这个版本 | 带来的好处 |
 |---|---|---|
 | 内核随包分发 | `oxidns-core` 子包在编译期内置官方核心、WebUI 和默认配置 | 刷完固件就有 DNS 能力，首次使用无需联网安装内核 |
-| 规则随包分发 | `oxidns-rules-baseline` 子包内置 2 份规则基线（AdGuard 主机名表 + 国内域名） | 首次启动完全离线完成，规则文件缺失时自动补齐 |
-| 规则订阅管理 | `Assets -> 规则基线` 检查 / 更新，带 SHA256 校验、暂存校验和回滚 | 一键完成规则升级，替换前先完成校验与暂存 |
+| 规则随 Geo 数据分发 | 广告与国内域名都在 `geosite.dat`（`category-ads-all` / `cn` 标签）里 | 不用额外装规则包；数据每日自动更新，永远不是陈旧快照 |
+| Geo 数据每日更新 | 核心 `download` 插件每天 03:00 拉取最新发布并原子替换 | 不用重刷固件就能拿到当天的新域名列表 |
 | 域名预热 | `Configuration -> 预热` 按 A / AAAA 提前查询并写入缓存 | 常用域名首次访问直接使用缓存，减少等待 |
 | 内核在线升级 | `Assets -> 内核` 的 `Check Update` | 不用重新编译固件即可升级内核 |
 | 日志筛选 | 关键词 + `plugin` / `qtype` / `rcode` 过滤，实时行数 | 快速定位某类查询，日志再多也能看 |
 | DNS 劫持 | `Configuration -> DNS Hijack` 一键把 LAN 53 端口重定向到本机 OxiDNS，IPv4/IPv6 全覆盖 | 局域网设备无需改 DNS 即可走 OxiDNS，能看到真实客户端 IP |
 | CodeMirror 编辑器 | 配置页用 YAML 语法高亮编辑器，带行号、内部滚动 | 编辑长配置不跳屏，改配置更直观 |
-| Geo 数据管理 | `Assets -> Geo 数据` 在线下载/更新 geoip.dat 与 geosite.dat，地址可改可还原 | 数据更新不用重新编译固件，默认走自建规则源 |
+| Geo 数据由核心托管 | 配置里的 `download` + `cron` 负责下载与重载，LuCI 不再提供 Geo 页 | 少一个手工入口，也少一个会写同一批文件的后端 |
 | API 凭据托管 | 用户名与密码存 `0600` 凭据文件，脚本注入 `${OXIDNS_API_USER}` / `${OXIDNS_API_PASS}` | UCI 与 YAML 都不放明文，旧密码一键迁移 |
 | 升级自愈 | 内核、WebUI、配置和规则在 sysupgrade 后自动恢复 | 保留配置升级固件后，重装一次插件即可恢复服务 |
 
@@ -34,13 +34,11 @@
 | `Configuration` | Settings | 仓库、bundle、代理、路径、日志与 API 凭据管理 |
 | `Configuration` | 预热 | 预热开关、域名清单、目标地址与周期、手动执行 |
 | `Assets` | 内核 | 安装、上传、升级、修复或移除内核 |
-| `Assets` | 规则基线 | 规则基线状态、检查更新、一键更新 |
-| `Assets` | Geo 数据 | geoip.dat / geosite.dat 状态、下载地址、目录、在线更新 |
 | `Diagnostics` | — | 内核完整探测（串行基线 + 管线、dial_addr / bootstrap / outbound）、dig 上游探测，以及日志过滤和刷新 |
 
 子标签采用懒渲染：只有首次切到该标签时才构建界面，避免编辑器在隐藏面板里量到零宽度；切走的标签会停止轮询，再次进入时恢复。
 
-> 安全提示：上传内核默认关闭。需要在 `Configuration -> Settings` 勾选“允许手动上传内核”，并且登录用户具备 `luci-app-oxidns-core-upload` ACL 组权限（默认 root 账号具备）；上传的二进制不会在校验阶段执行，仅作为服务内核运行。上传安装的二进制必须与固件内置的 `/usr/share/oxidns/runtime-pins.json` 中 `core.binary_sha256` 逐字节一致，否则拒绝安装并写 syslog；没有 pin 文件时同样拒绝。`Assets -> Geo 数据` 可填写可选 SHA-256 校验值，下载内容校验失败会保留现有数据。
+> 安全提示：上传内核默认关闭。需要在 `Configuration -> Settings` 勾选“允许手动上传内核”，并且登录用户具备 `luci-app-oxidns-core-upload` ACL 组权限（默认 root 账号具备）；上传的二进制不会在校验阶段执行，仅作为服务内核运行。上传安装的二进制必须与固件内置的 `/usr/share/oxidns/runtime-pins.json` 中 `core.binary_sha256` 逐字节一致，否则拒绝安装并写 syslog；没有 pin 文件时同样拒绝。Geo 数据不做校验和：它按数据通道处理，下载失败保留旧文件。
 
 ### 运行时信任根（runtime-pins.json）
 
@@ -50,19 +48,19 @@
 |---|---|
 | `core.tag` / `core.sha256` | 内核更新固定到该 release tag，并要求发布资产 digest 与 pin 一致；不匹配则拒绝 |
 | `core.binary_sha256` | 上传内核安装前校验解包后 ELF 的 SHA-256；不匹配或无 pin 则拒绝（上传=root 执行） |
-| `geoip.tag` / `geoip.sha256` | GeoIP 默认下载地址固定到该 tag，digest 强制校验，缺失/失配即拒绝 |
-| `geosite.tag` / `geosite.sha256` | GeoSite 默认下载地址固定到该 tag，digest 强制校验，缺失/失配即拒绝 |
+| `geoip.tag` / `geoip.sha256` | 只记录随固件分发的 GeoIP 出处；更新目标由配置里的 latest 指针决定，不读取此 pin |
+| `geosite.tag` / `geosite.sha256` | 只记录随固件分发的 Geo 数据出处（溯源用）；运行时不读取，更新目标由 `releases/latest` 决定 |
 
-**规则订阅刻意不做 pin。** 规则是数据，不是可执行文件：`Assets -> 规则基线` 的检查与更新每次都解析**最新发布的** `rules-v*` release，只校验该 release 资产自带的 SHA-256，然后暂存、内容校验、原子替换并回滚保护。旧版曾把 `rules.tag` 写进固件，结果是页面把“最新”解析成打包时的基线、与已安装版本相同，于是永远显示“无更新”，换一份广告域名列表都得重刷整机——这条 pin 已移除。设备端只会向前更新：已安装版本比线上更新时会拒绝降级。
+**规则数据刻意不做 pin。** 规则是数据，不是可执行文件：广告与国内域名都在 `geosite.dat`（`category-ads-all` / `cn` 标签）里。Geo 数据的默认地址是 GitHub 的 `releases/latest/download/` 指针，由 GitHub 在下载时重定向到**最新发布的** release，全程不查询 release API、也不做 SHA-256 校验。完整性靠 HTTP 成功、暂存后原子替换与失败保留旧文件保障。旧版曾把 tag 写进固件，结果是页面把“最新”解析成打包时的那份、与已安装版本相同，于是永远显示“无更新”，换一份广告域名列表都得重刷整机——这条 pin 已移除。
 
-**默认 fail-closed（仅内核与 Geo）**：没有有效 core pin 时，`Core -> Check Update` 和内核上传会被拒绝，除非显式设置 `UCI oxidns.main.allow_unpinned_release=1` 选择信任可变的 `releases/latest`。**Geo 数据不适用该 opt-in**：默认 URL 始终要求固件 pin；自定义 URL 必须自带 64-hex digest，否则保存阶段即拒绝。显式 opt-in 时若 core pin 存在仍然强制校验。所有 pin 命中、失配与 opt-in 都写入 syslog（`luci-app-oxidns` tag）。
+**默认 fail-closed（仅内核）**：没有有效 core pin 时，`Core -> Check Update` 和内核上传会被拒绝，除非显式设置 `UCI oxidns.main.allow_unpinned_release=1` 选择信任可变的 `releases/latest`。**Geo 数据不适用该 opt-in**：默认 URL 就是 `releases/latest` 指针，不使用 SHA-256 pin；自定义地址同样不需要校验和（在 `config.yaml` 的 `geo_download` 里改）。显式 opt-in 时若 core pin 存在仍然强制校验。所有 pin 命中、失配与 opt-in 都写入 syslog（`luci-app-oxidns` tag）。
 
-**更新 pin 的流程**（升级内核或 Geo 数据时必须同步更新；规则基线不需要手工同步）：
+**更新 pin 的流程**（升级内核时必须同步更新；Geo 数据跟随最新发布，不需要手工同步）：
 1. 从 `svenshi/oxidns` 对应 tag 下载 `oxidns-<target>.tar.gz`，`sha256sum` 得到 archive hash → `core.sha256`；
 2. 解包后对 `oxidns` 二进制 `sha256sum` → `core.binary_sha256`；
-3. 与 `oxidns-core/Makefile`、`pins/rules-dat.mk` 的版本/hash 保持一致后重新打包。
+3. 与 `oxidns-core/Makefile` 的版本/hash 保持一致后重新打包。Geo 的 `runtime-pins.json` 条目由 `buddycompile` 的 `pin-geodata.py` 随 geodata pin 自动同步，不需要手工改。
 
-规则基线由 `.github/workflows/rules-release.yml` 在发布后自动写回 `oxidns-rules-baseline/Makefile`（提交 `chore(rules): pin bundled baseline to <version> [skip ci]`），因此随包分发的基线始终等于最新一次发布；已在用的设备无需等待新固件，直接在 `规则基线` 页点“更新”即可拿到同一份数据。
+Geo 数据不需要在固件里 pin：核心的 `download` 插件每天 03:00 自动拉取最新发布并替换，已在用的设备无需等待新固件。`runtime-pins.json` 里的 `geoip` / `geosite` 条目只记录随固件分发的那份数据的出处，方便追溯。
 
 > API 监听自动探测失败时回退到 `127.0.0.1:9199`，不再回退 `0.0.0.0`，避免把带认证的 API/WebUI 暴露到包括 WAN 在内的所有接口。若需非回环监听，请显式设置 `api.http.listen` 并配置 TLS 与防火墙。
 
@@ -101,8 +99,8 @@ cp /usr/share/oxidns/config.full.yaml /etc/oxidns/config.yaml
 
 | 项目 | 模板默认值 | 说明 |
 |---|---|---|
-| Geo 数据路径 | `/usr/share/v2ray/geosite.dat`、`geoip.dat` | 与 `Assets -> Geo 数据` 保持一致 |
-| 规则文件 | `/etc/oxidns/rules/` | 由规则基线自动补齐 |
+| Geo 数据路径 | `/usr/share/v2ray/geosite.dat`、`geoip.dat` | 与 `config.full.yaml` 的 `geo_download` 目标保持一致 |
+| 允许列表 | `/etc/oxidns/rules/allowlist.txt` | 由 LuCI 管理，匹配到的域名直接放行 |
 | 学习缓存 | `/var/lib/oxidns/learned-cn.txt` | 插件管理文件，不要手工编辑 |
 | 隐私 / 安全名单 | `privacy_domains`、`manual_block` 为空 | 按需填入自己的域名，隐私域名不写日志与审计 |
 | 内网与本地应答 | `domain:lan`、`domain:home.arpa`、`192.0.2.10` 示例 | 换成内网域名和保留地址规划 |
@@ -148,18 +146,20 @@ logread -t oxidns-prewarm              # 查看每轮结果
 dig @127.0.0.1 -p 5333 youtube.com A   # 验证监听口在应答（端口以 config.yaml 为准）
 ```
 
-## 规则基线
+## 规则数据
 
-基线只包含 OxiDNS 实际加载的 2 份列表，构建时从上游拉取并校验，设备中不需要再做格式转换：
+规则不再单独随包分发，全部并入 `geosite.dat`：
 
-| 文件 | 用途 |
+| 标签 | 用途 |
 |---|---|
-| `cn-domains.txt` | 国内域名长尾，配合 geosite 判定国内组 |
-| `adguard-hostlist.txt` | AdGuard HostlistsRegistry 规则 |
+| `category-ads-all` | 广告与追踪域名。已把 anti-AD、AdRules、neoDevHost、netforge-ads 四个标签合并进来 |
+| `cn` | 国内域名长尾，配合 `geoip` 判定国内组 |
 
-广告拦截的域名部分由 `geosite.dat` 的 `category-ads-all` 承担。自建的 `NetForgeCN/v2ray-rules-dat` 已把 anti-AD、AdRules、neoDevHost、netforge-ads 四个标签合并进 `category-ads-all`，因此独立的 `anti-ad-domains.txt` / `adrules-domains.txt` / `neodevhost-domains.txt` 已从配置、基线与构建脚本中移除，避免每条查询重复查询数张几乎完全相同的 trie。放行误杀请写 `allowlist.txt`（它在广告层之前）；AdGuard 的 `@@` 只在自己的 provider 内生效，不能放行 geosite 命中的域名。
+自建的 `NetForgeCN/v2ray-rules-dat` 负责生产这两个标签：AdGuard 过滤器由专用解析器提取（支持 `||domain^`、`||domain^$modifier`、`||domain^.`、`.domain^`、`|domain^` 全部形态，并跳过 `@@` 例外、`$badfilter`、URL 规则与裸 IP），国内域名来自 dnsmasq-china-list。
 
-`cn-domains.txt` 由 dnsmasq-china-list 在构建机上转换生成，原始 conf 不随包分发。规则更新由 `Rules` 页统一处理，先校验再替换；校验不通过时自动保留上一版。
+更新由核心的 `download` 插件完成：配置模板内置 `releases/latest/download/` 指针，每天 03:00 由 `cron` 触发下载，随后 `reload_provider` 重新读取 `geoip.dat` / `geosite.dat`。下载先写临时文件再原子替换，失败时保留旧文件，不会驱动核心重启。
+
+放行误杀请写 `/etc/oxidns/rules/allowlist.txt`（它在广告层之前）。
 
 ## DNS 劫持（DNS Hijack）
 
@@ -174,18 +174,17 @@ dig @127.0.0.1 -p 5333 youtube.com A   # 验证监听口在应答（端口以 co
 
 ## Geo 数据（Geo Data）
 
-`Geo Data` 页管理 OxiDNS 的 `geosite.dat` 与 `geoip.dat`（供配置里的 `geosite_cn` / `geoip_cn` 等 provider 使用，落点 `/usr/share/v2ray`）。
-
-默认下载地址指向自建的 **`NetForgeCN/v2ray-rules-dat`** release 资产：以 Loyalsoldier 全集为基础，额外合并 `netforge-antiad` / `netforge-adrules` / `netforge-neodev` / `netforge-ads` 广告标签（都并入 `category-ads-all`）。默认 URL 由固件 `runtime-pins.json` 中的固定 tag 生成，不再跟随可变的 `releases/latest`；对应 SHA-256 也在同一文件里，下载时强制校验，缺失或失配即失败并保留现有数据。自定义 URL 仍允许，但必须同时填写 64 位十六进制 SHA-256 pin；未填会在保存阶段被拒绝。
+Geo 数据由核心的 `download` 插件托管，LuCI 不再提供 Geo 页面，也没有对应的 rpcd 下载接口。配置模板 `/usr/share/oxidns/config.full.yaml` 里的 `geo_download` 与 `maintenance_cron` 是唯一入口：
 
 | 项目 | 默认值 |
 |---|---|
-| GeoIP 地址 | `https://github.com/NetForgeCN/v2ray-rules-dat/releases/download/<pinned-tag>/geoip.dat` |
-| GeoSite 地址 | `https://github.com/NetForgeCN/v2ray-rules-dat/releases/download/<pinned-tag>/geosite.dat` |
+| GeoIP 地址 | `https://github.com/NetForgeCN/v2ray-rules-dat/releases/latest/download/geoip.dat` |
+| GeoSite 地址 | `https://github.com/NetForgeCN/v2ray-rules-dat/releases/latest/download/geosite.dat` |
 | 存储目录 | `/usr/share/v2ray` |
-| SHA-256 | `/usr/share/oxidns/runtime-pins.json` 的 `geoip.sha256` / `geosite.sha256` |
+| 更新周期 | 每天 03:00（Asia/Shanghai），下载后重载 geo provider |
+| SHA-256 | 不校验；数据通道不做固件 pin |
 
-下载地址与存储目录都可在页面修改并一键恢复默认；下载先写临时文件再原子替换，失败时保留现有文件，勾选「下载后重启」可在成功后让新数据立即生效。更新 `runtime-pins.json` 的 geo tag/hash 时，需与 `buddycompile` 的 `pins/rules-dat.mk` 保持一致。
+`startup_if_missing` 显式设为 `false`：开机时上行链路可能尚未就绪，启动阶段下载失败会直接中止核心。首份文件由固件的 `v2ray-geoip` / `v2ray-geosite` 包提供，之后由 cron 刷新。要自定义地址或周期，编辑 `/etc/oxidns/config.yaml` 的 `geo_download` 与 `maintenance_cron`，再用 `Configuration -> 配置文件` 保存；`runtime-pins.json` 的 geo tag/hash 只记录固件自带数据的出处，不参与运行时更新。
 
 ## 构建与安装
 
@@ -203,7 +202,7 @@ make menuconfig
 make package/luci-app-oxidns/compile V=s
 ```
 
-硬依赖（选中插件会一起选中）：`oxidns-core`、`oxidns-rules-baseline`、`bind-dig`（预热用 `dig`）、`coreutils-stat`（凭据文件权限检测用 `stat`，精简镜像仍可回退到 `ls -ld`），以及 LuCI/rpcd 基础组件 `luci-base`、`rpcd`、`jsonfilter`、`uclient-fetch`、`ca-bundle`。产物在 `bin/packages/<架构>/`。
+硬依赖（选中插件会一起选中）：`oxidns-core`、`v2ray-geoip` / `v2ray-geosite`（提供配置读取的 `/usr/share/v2ray/{geoip,geosite}.dat`）、`bind-dig`（预热用 `dig`）、`coreutils-stat`（凭据文件权限检测用 `stat`，精简镜像仍可回退到 `ls -ld`），以及 LuCI/rpcd 基础组件 `luci-base`、`rpcd`、`jsonfilter`、`uclient-fetch`、`ca-bundle`。产物在 `bin/packages/<架构>/`。
 
 OpenWrt 25.12 及更新版本的 LuCI 要求每个 JS 模块都返回 `baseclass.extend()` / `view.extend()` 生成的类构造器；本插件所有视图与 `parts/*` 模块都已按此实现（LuCI 的 `require` 会 `new` 这个类并把实例交给调用方）。
 
@@ -226,22 +225,20 @@ cd luci-app-oxidns
 # 只打插件，内核到页面安装；版本号默认读取根目录 Makefile
 ./scripts/build-luci-package.sh 0.2.0 dist
 
-# 内置内核 + 规则基线（按路由器架构选 release 资产），先下载再校验
+# 内置内核（按路由器架构选 release 资产），先下载再校验
 curl -fL -O https://github.com/svenshi/oxidns/releases/download/v1.7.1/oxidns-x86_64-unknown-linux-musl.tar.gz
-curl -fL -O https://github.com/NetForgeCN/luci-app-oxidns/releases/download/rules-v2026.11.24.0419/oxidns-rules-baseline-2026.11.24.0419.tar.gz
 cat > sha256sums.txt <<'EOF'
 6c82984e477d70d0c9259a6c7997496e248c78a384b2b7585908bba7f4af854c  oxidns-x86_64-unknown-linux-musl.tar.gz
-1084a9aa8a7986c6159fbeba78433ff64c26567bfe0f782822fc3898023b2a6a  oxidns-rules-baseline-2026.11.24.0419.tar.gz
 EOF
 sha256sum -c sha256sums.txt
 ./scripts/build-luci-package.sh 0.2.0 dist-embedded \
 	oxidns-x86_64-unknown-linux-musl.tar.gz \
-	oxidns-rules-baseline-2026.11.24.0419.tar.gz \
-	6c82984e477d70d0c9259a6c7997496e248c78a384b2b7585908bba7f4af854c \
-	1084a9aa8a7986c6159fbeba78433ff64c26567bfe0f782822fc3898023b2a6a
+	6c82984e477d70d0c9259a6c7997496e248c78a384b2b7585908bba7f4af854c
 ```
 
-脚本强制要求这两个归档的 SHA256，校验失败或归档里含绝对路径、`..`、链接、设备文件时立即退出。升级内核或基线版本时，请同步更新 `oxidns-core/Makefile` / `oxidns-rules-baseline/Makefile` 中的哈希和上面的校验值。
+脚本强制要求归档的 SHA256，校验失败或归档里含绝对路径、`..`、链接、设备文件时立即退出。升级内核版本时，请同步更新 `oxidns-core/Makefile` 中的哈希和上面的校验值。
+
+规则数据不再随包分发：广告与国内域名都在 `geosite.dat` 里，由核心 `download` 插件每日 03:00 自动更新。
 
 安装（本地包未签名，先校验构建脚本生成的 `sha256sums.txt` 再安装）：
 
@@ -260,9 +257,9 @@ apk add ./luci-app-oxidns_*.apk ./luci-i18n-oxidns-zh-cn_*.apk
 - 内核和 WebUI 放在持久区 `/etc/oxidns/core/`，`/usr/bin/oxidns`、`/usr/share/oxidns/webui` 只是指向它的符号链接；
 - LuCI 页面、rpcd 后端和 `/etc/init.d/oxidns` 由软件包安装在 `/usr`，刷固件时会被新固件中的版本覆盖；配置、规则和内核留在 `/etc`；
 - `/etc/oxidns`、`/etc/config/oxidns` 加入 `/etc/sysupgrade.conf`，配置跨固件升级保留；
-- 开机时自动补齐缺失的符号链接和规则文件；
+- 开机时自动补齐缺失的符号链接；
 - 升级固件时勾选“保留配置”，刷完需要重新安装一次插件，才能恢复 `/usr` 下的页面、rpcd 与 init 脚本（持久的内核/配置无需再次下载）；
-- 内核升级用 `Core -> Check Update`，规则升级用 `Rules` 页，二者互不影响。
+- 内核升级用 `Core -> Check Update`；Geo 数据由配置里的 `download` + `cron` 每日自动更新，不再有页面入口，二者互不影响。
 - WebUI 升级路径：内核自带升级器固定写到工作目录下的 `webui`（`-d` 参数，默认 `/var/lib/oxidns`），而页面服务的是 `/usr/share/oxidns/webui`。服务启动时会把前者链接到后者（仅当配置里的 `api.http.webui.root` 就是这个受管路径），这样内核自升级更新的是真正在用的页面。以前升级完仍显示旧版，就是这个目录没被链接；已经卡住的设备先在 `Core` 页跑一次 `Repair Reinstall` 把页面拉回当前内核版本。此项来自上游 `f37dbbd`（2026-11-23）。
 
 ## 默认路径
@@ -275,7 +272,7 @@ apk add ./luci-app-oxidns_*.apk ./luci-i18n-oxidns-zh-cn_*.apk
 | 完整配置模板（只读） | `/usr/share/oxidns/config.full.yaml` |
 | 工作目录 | `/var/lib/oxidns` |
 | UCI 配置 | `/etc/config/oxidns` |
-| 规则基线（只读） | `/usr/share/oxidns/rules-baseline` |
+| Geo 数据 | `/usr/share/v2ray/` |
 | 规则工作副本 | `/etc/oxidns/rules` |
 | 预热清单 | `/etc/oxidns/prewarm.txt` |
 | 服务脚本 | `/etc/init.d/oxidns` |
