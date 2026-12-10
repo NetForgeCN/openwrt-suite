@@ -68,7 +68,13 @@ msgstr ""
 msgid "All"
 msgstr ""
 
+msgid "All Metrics"
+msgstr ""
+
 msgid "Allow manually uploaded cores"
+msgstr ""
+
+msgid "Also on another tab"
 msgstr ""
 
 msgid "Answer IP"
@@ -90,9 +96,6 @@ msgid "Applying service action..."
 msgstr ""
 
 msgid "Archive"
-msgstr ""
-
-msgid "Assets"
 msgstr ""
 
 msgid "Auto (UDP first, TCP if no answer)"
@@ -119,13 +122,13 @@ msgstr ""
 msgid "Bundle"
 msgstr ""
 
+msgid "Cache"
+msgstr ""
+
 msgid "Cancel"
 msgstr ""
 
 msgid "Check Update"
-msgstr ""
-
-msgid "Check the DNS path or manage the credentials used by the OxiDNS API."
 msgstr ""
 
 msgid "Clear"
@@ -186,6 +189,9 @@ msgid "Connection"
 msgstr ""
 
 msgid "Control the OpenWrt init service for OxiDNS."
+msgstr ""
+
+msgid "Copy"
 msgstr ""
 
 msgid "Core"
@@ -323,6 +329,9 @@ msgstr ""
 msgid "Domain"
 msgstr ""
 
+msgid "Domains"
+msgstr ""
+
 msgid "Download core archive"
 msgstr ""
 
@@ -333,6 +342,15 @@ msgid "Download release metadata"
 msgstr ""
 
 msgid "Edit, validate, and save the full OxiDNS YAML configuration file."
+msgstr ""
+
+msgid "Search metric name or Chinese label"
+msgstr ""
+
+msgid "Violet outline = already shown on another tab. Values are process counters since core start."
+msgstr ""
+
+msgid "empty or unparseable response"
 msgstr ""
 
 msgid "Empty: probe every upstream in config.yaml"
@@ -440,6 +458,9 @@ msgstr ""
 msgid "GitHub token"
 msgstr ""
 
+msgid "Health"
+msgstr ""
+
 msgid "Inconclusive"
 msgstr ""
 
@@ -506,13 +527,16 @@ msgstr ""
 msgid "LuCI can download the official OxiDNS release archive, install an uploaded .tar.gz archive or single oxidns binary, check for new releases and update the core in place."
 msgstr ""
 
-msgid "Manage API credentials"
-msgstr ""
-
 msgid "Manage the OxiDNS runtime, service, configuration, and logs from LuCI."
 msgstr ""
 
 msgid "Max upstreams"
+msgstr ""
+
+msgid "Metrics"
+msgstr ""
+
+msgid "Metrics data could not be loaded"
 msgstr ""
 
 msgid "Migrate UCI password"
@@ -588,6 +612,9 @@ msgid "Outbound profile (optional)"
 msgstr ""
 
 msgid "Overrides config.yaml for this run."
+msgstr ""
+
+msgid "Overview"
 msgstr ""
 
 msgid "OxiDNS"
@@ -770,7 +797,7 @@ msgstr ""
 msgid "Removing OxiDNS core..."
 msgstr ""
 
-msgid "Repair Reinstall"
+msgid "Repair installation"
 msgstr ""
 
 msgid "Repair reinstalling OxiDNS core..."
@@ -780,6 +807,9 @@ msgid "Reports serial and pipeline verdicts, answer IPs, RCODE, latency and the 
 msgstr ""
 
 msgid "Repository"
+msgstr ""
+
+msgid "request failed"
 msgstr ""
 
 msgid "Reset"
@@ -843,6 +873,9 @@ msgid "Save Settings"
 msgstr ""
 
 msgid "Save credentials"
+msgstr ""
+
+msgid "Save prewarm settings"
 msgstr ""
 
 msgid "Save these credentials now"
@@ -969,6 +1002,9 @@ msgid "The OxiDNS service is not available."
 msgstr ""
 
 msgid "The UCI command is not available."
+msgstr ""
+
+msgid "The values below may be zero because of these failures, not because there is no traffic."
 msgstr ""
 
 msgid "The configuration content is empty."
@@ -1182,6 +1218,9 @@ msgid "Validate uploaded core"
 msgstr ""
 
 msgid "Validating configuration..."
+msgstr ""
+
+msgid "Values below are read-only. Copy them before closing this dialog."
 msgstr ""
 
 msgid "Verify checksum"

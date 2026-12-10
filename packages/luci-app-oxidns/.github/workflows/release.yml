@@ -9,6 +9,11 @@ name: Release
 # The quick .ipk packages are still built locally because they are a pure
 # packaging step from this repo's source (no cross toolchain, no SDK download)
 # and keep the direct-from-source install path working.
+#
+# A version tag that does not match this repo's PKG_VERSION comes from the
+# buddycompile cross-repo publisher (which already uploaded the firmware's
+# exact apks under that tag). Those tags are recognised in Resolve version and
+# skipped instead of failing this workflow.
 on:
   push:
     tags:
@@ -41,6 +46,7 @@ jobs:
     timeout-minutes: 25
     outputs:
       version: ${{ steps.version.outputs.version }}
+      skip: ${{ steps.version.outputs.skip }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -70,17 +76,26 @@ jobs:
           esac
           expected="$(sed -n 's/^PKG_VERSION:=//p' Makefile | head -n 1)"
           if [ "${version#v}" != "$expected" ]; then
+            if [ "$EVENT_NAME" = push ]; then
+              echo "::notice::tag $version does not match PKG_VERSION $expected; assuming a buddycompile cross-repo release and skipping"
+              echo "version=$version" >> "$GITHUB_OUTPUT"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             echo "version $version does not match PKG_VERSION $expected in Makefile" >&2
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
 
       - name: Run release checks
+        if: steps.version.outputs.skip != 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: scripts/release-check.sh "$VERSION" dist-quick
 
       - name: Upload quick packages
+        if: steps.version.outputs.skip != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: luci-app-oxidns-quick
@@ -89,7 +104,7 @@ jobs:
           retention-days: 7
 
   publish:
-    if: ${{ !endsWith(github.ref_name, '-pre') }}
+    if: ${{ !endsWith(github.ref_name, '-pre') && needs.validate.outputs.skip != 'true' }}
     name: Publish release from buddy's apks
     needs:
       - validate

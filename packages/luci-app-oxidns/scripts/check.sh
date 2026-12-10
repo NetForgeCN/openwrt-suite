@@ -29,6 +29,7 @@ for (const file of [
 	'htdocs/luci-static/resources/view/oxidns/config.js',
 	'htdocs/luci-static/resources/view/oxidns/data.js',
 	'htdocs/luci-static/resources/view/oxidns/logs.js',
+	'htdocs/luci-static/resources/view/oxidns/metrics.js',
 	'htdocs/luci-static/resources/view/oxidns/modal.js',
 	'htdocs/luci-static/resources/view/oxidns/parts/overview.js',
 	'htdocs/luci-static/resources/view/oxidns/parts/core.js',
@@ -56,7 +57,7 @@ const viewPaths = menuPaths.filter(k => menu[k].hidden !== true);
 if (viewPaths.length !== 4)
 	throw new Error(`expected 4 visible consolidated views, found ${viewPaths.length}: ${viewPaths.join(', ')}`);
 const compatPaths = [
-	'core', 'settings', 'hijack', 'prewarm'
+	'core', 'data', 'settings', 'hijack', 'prewarm'
 ].map(name => `admin/services/oxidns/${name}`);
 for (const path of compatPaths) {
 	const entry = menu[path];
@@ -145,6 +146,54 @@ grep -q 'OXIDNS_API_USER=\$API_USER' root/etc/init.d/oxidns
 grep -q 'OXIDNS_API_PASS=\$API_PASS' root/etc/init.d/oxidns
 grep -q 'export OXIDNS_API_USER' root/usr/libexec/rpcd/luci.oxidns
 grep -q 'export OXIDNS_API_PASS' root/usr/libexec/rpcd/luci.oxidns
+# Every rpcd method that calls the core API must resolve credentials through
+# the shared helper. load_api_credentials() only fills API_USER/API_PASS, so a
+# method reading OXIDNS_API_* right after it sends an empty Basic Auth header;
+# the metrics proxy then returned api_auth on an authenticated core and every
+# panel silently rendered as zero.
+grep -q '^resolve_api_credentials()' root/usr/libexec/rpcd/luci.oxidns
+test "$(grep -c '^[[:space:]]*resolve_api_credentials$' root/usr/libexec/rpcd/luci.oxidns)" -ge 2
+awk '/^metrics_core_get\(\)/{f=1} f&&/resolve_api_credentials/{ok=1} f&&/^}/{exit ok?0:1}' root/usr/libexec/rpcd/luci.oxidns
+awk '/^metrics_core_get\(\)/{f=1} f&&/load_api_credentials/{bad=1} f&&/^}/{exit bad?1:0}' root/usr/libexec/rpcd/luci.oxidns
+# [Diagnostics] With log_syslog=0 the core writes only to log.file; logread
+# stays empty even though every query is logged. Keep the file fallback.
+grep -q '^core_log_file_path()' root/usr/libexec/rpcd/luci.oxidns
+grep -q '^read_core_log_file()' root/usr/libexec/rpcd/luci.oxidns
+grep -q 'read_core_log_file "\$LIMIT" "\$TMP_FILE"' root/usr/libexec/rpcd/luci.oxidns
+grep -q 'emit_log_lines_json "\$LOG_SOURCE"' root/usr/libexec/rpcd/luci.oxidns
+# [Diagnostics] v1.7.x keeps per-query INFO in an in-memory ring exposed at
+# /api/logs, which is the only reliable source when syslog/log.file are empty.
+grep -q '^emit_logs_core()' root/usr/libexec/rpcd/luci.oxidns
+grep -q 'metrics_core_get "/api/logs"' root/usr/libexec/rpcd/luci.oxidns
+grep -q '"logs_core"' root/usr/share/rpcd/acl.d/luci-app-oxidns.json
+grep -q 'callLogsCore' htdocs/luci-static/resources/view/oxidns/logs.js
+grep -q 'parseCoreLogBody' htdocs/luci-static/resources/view/oxidns/logs.js
+# [Process cards] PID discovery is pure /proc: comm is the executable name,
+# so one walk of /proc/[0-9]*/comm is exact and needs no pidof/pgrep applet.
+grep -q '^find_core_pid()' root/usr/libexec/rpcd/luci.oxidns
+grep -q '/proc/\[0-9\]\*' root/usr/libexec/rpcd/luci.oxidns
+grep -q 'FCP_DIR/comm' root/usr/libexec/rpcd/luci.oxidns
+grep -q 'PROC_PID="\$(find_core_pid)"' root/usr/libexec/rpcd/luci.oxidns
+# service_running() must reuse the same /proc path, not a pgrep fallback.
+grep -q '\[ -n "\$(find_core_pid)" \]' root/usr/libexec/rpcd/luci.oxidns
+if grep -qE 'pidof oxidns|pgrep -x oxidns' root/usr/libexec/rpcd/luci.oxidns; then
+	echo "error: process discovery must not use pidof/pgrep, only /proc" >&2
+	exit 1
+fi
+# [Metrics] blocked totals must survive a missing recorder row, and the
+# outbound2cn stage must outrank the earlier abroad log in domain filtering.
+grep -q 'blackhole_block_total' htdocs/luci-static/resources/view/oxidns/metrics.js
+grep -q "\[ 'outbound2cn', 'log_outbound2cn' \]" htdocs/luci-static/resources/view/oxidns/metrics.js
+grep -q 'callDetail(map\[k\].sample.id)' htdocs/luci-static/resources/view/oxidns/metrics.js
+# [Metrics catalogue] sixth tab must reuse the Prometheus snapshot only, mark
+# families already shown on earlier tabs, and keep system basics collapsed.
+grep -q 'function buildAllMetrics' htdocs/luci-static/resources/view/oxidns/metrics.js
+grep -q "id: 'all-metrics'" htdocs/luci-static/resources/view/oxidns/metrics.js
+grep -q 'var SHOWN_METRICS' htdocs/luci-static/resources/view/oxidns/metrics.js
+grep -q 'metric-card-repeat' htdocs/luci-static/resources/view/oxidns/metrics.js
+grep -q 'collapsed: true' htdocs/luci-static/resources/view/oxidns/metrics.js
+grep -q 'network_resolver_refresh_latency_ms_total' htdocs/luci-static/resources/view/oxidns/metrics.js
+grep -q 'metric-card-repeat' htdocs/luci-static/resources/view/oxidns/styles.js
 # Boot self-heal: missing/unsafe/incomplete credential files must be
 # regenerated before procd builds the env, otherwise a fresh firmware with an
 # unresolvable ${OXIDNS_API_USER}/${OXIDNS_API_PASS} leaves the API/WebUI dead.
@@ -155,15 +204,17 @@ grep -q 'auth_write_file()' root/usr/libexec/oxidns-auth
 grep -q 'ensure_api_credentials' root/etc/init.d/oxidns
 grep -q 'uci -q delete "$UCI_PACKAGE.$UCI_SECTION.api_pass"' root/usr/libexec/rpcd/luci.oxidns
 grep -q 'api-credentials' htdocs/luci-static/resources/view/oxidns/parts/settings.js
-# [Credential UI] 密码框必须按 LuCI 自带控件渲染：cbi-input-password 星号 +
-# .control-group 里的显示按钮紧随输入框。之前生成/查看凭据用的是明文 input，
-# 一次性密码直接以光文出现在弹窗里。
+# [Credential UI] 生成弹窗里的密码框按 LuCI 自带控件渲染：cbi-input-password
+# 星号 + .control-group 里的显隐按钮。查看弹窗则是纯文本只读值 + 复制按钮，
+# 不能出现伪装成可编辑的 readonly input。
 SETTINGS=htdocs/luci-static/resources/view/oxidns/parts/settings.js
 grep -q 'function passwordField(input)' "$SETTINGS"
 grep -q 'cbi-input-password' "$SETTINGS"
 grep -q 'cbi-button cbi-button-neutral' "$SETTINGS"
 grep -A1 "passwordField(E('input', {" "$SETTINGS" | grep -q 'oxidns-generated-password'
-grep -A1 "passwordField(E('input', {" "$SETTINGS" | grep -q 'oxidns-revealed-password'
+grep -q 'function readOnlyValue(' "$SETTINGS"
+grep -q 'oxidns-readonly-value' "$SETTINGS"
+grep -q 'copyValueButton(' "$SETTINGS"
 # 上面这些只能证明函数名和类名还在：输入框可能仍是 type=text，显示按钮可能落在
 # .control-group 外面，保存后 proxy 可能被改回明文。用真实 LuCI 客户端渲染面板、
 # 打开两个凭据弹窗并真的点按钮，断言运行时 DOM。退出码 2 表示缺 jsdom/LUCI_RES，
@@ -186,6 +237,7 @@ grep -q 'config_upstreams' root/usr/libexec/rpcd/luci.oxidns
 grep -q ',"ttl":' root/usr/libexec/rpcd/luci.oxidns
 grep -q '"upstream_probe"' root/usr/share/rpcd/acl.d/luci-app-oxidns.json
 grep -q 'upstream-probe' htdocs/luci-static/resources/view/oxidns/logs.js
+grep -q "id.*oxidns-log-limit" htdocs/luci-static/resources/view/oxidns/logs.js
 grep -q 'upstream-probe' htdocs/luci-static/resources/view/oxidns/parts/overview.js
 # [Full core probe] keep the RPC, ACL and the Logs panel wired together.
 grep -q '"core_probe"' root/usr/libexec/rpcd/luci.oxidns

@@ -43,6 +43,21 @@ load_api_credentials() {
 }
 [ -r "$AUTH_LIB" ] && . "$AUTH_LIB"
 
+# load_api_credentials() (from oxidns-auth) only fills API_USER / API_PASS.
+# Every rpcd method that calls the core API must resolve these into
+# OXIDNS_API_USER / OXIDNS_API_PASS through this helper; reading the exported
+# variables directly sends an empty Basic Auth header to an authenticated
+# core, which answers 401 and leaves every metrics panel at zero.
+resolve_api_credentials() {
+	load_api_credentials
+	if [ -z "${OXIDNS_API_USER:-}" ] && [ -n "$API_USER" ]; then
+		OXIDNS_API_USER="$API_USER"
+	fi
+	if [ -z "${OXIDNS_API_PASS:-}" ]; then
+		OXIDNS_API_PASS="${API_PASS:-$(uci_get api_pass '')}"
+	fi
+}
+
 # The rule working copy. Only the operator's own allowlist lives here; the
 # dynamic_domain_set provider creates and manages that file itself. The rule
 # subscriptions themselves are part of the geo data (the category-ads-all and
@@ -159,6 +174,17 @@ json_file_string() {
 		if [ "$FILE_BYTES" -le "$MAX_JSON_FILE_BYTES" ]; then
 			json_escape_stream < "$1"
 		fi
+	fi
+	printf '"'
+}
+
+# Core API bodies (query records) can exceed MAX_JSON_FILE_BYTES: 500 records
+# measured ~787KB on a live core. json_file_string would silently return an
+# empty string for them, so stream the body directly with the same escaper.
+json_body_file_string() {
+	printf '"'
+	if [ -n "$1" ] && [ -f "$1" ] && [ ! -L "$1" ]; then
+		json_escape_stream < "$1"
 	fi
 	printf '"'
 }
@@ -568,13 +594,7 @@ load_settings() {
 	# same values. Precedence: root-only credential file, then already-exported
 	# env, then legacy UCI password. Empty/absent stays unset on purpose:
 	# oxidns must fail closed instead of running with a weak password.
-	load_api_credentials
-	if [ -z "${OXIDNS_API_USER:-}" ] && [ -n "$API_USER" ]; then
-		OXIDNS_API_USER="$API_USER"
-	fi
-	if [ -z "${OXIDNS_API_PASS:-}" ]; then
-		OXIDNS_API_PASS="${API_PASS:-$(uci_get api_pass '')}"
-	fi
+	resolve_api_credentials
 	# Only export non-empty values: an exported-but-empty variable would be
 	# seen as "defined" by oxidns and yield an empty credential.
 	if [ -n "${OXIDNS_API_USER:-}" ]; then
@@ -613,9 +633,8 @@ service_running() {
 	if [ -x "$INIT" ] && "$INIT" status >/dev/null 2>&1; then
 		return 0
 	fi
-	if command -v pgrep >/dev/null 2>&1 && pgrep -x oxidns >/dev/null 2>&1; then
-		return 0
-	fi
+	# Same /proc source as the process cards; no pgrep applet needed.
+	[ -n "$(find_core_pid)" ] && return 0
 	return 1
 }
 
@@ -957,6 +976,63 @@ detect_rust_target() {
 	esac
 }
 
+# Find the core PID straight from /proc. The kernel sets /proc/<pid>/comm to
+# the executable name (oxidns -- six characters, well inside the 16-byte comm
+# limit), so matching comm is exact and needs no external applet. Walking
+# /proc is the single, universal path: pidof/pgrep are optional BusyBox applets
+# that are absent on some firmware builds, and cmdline adds nothing because a
+# process whose comm differs from oxidns is not the core we want to measure.
+find_core_pid() {
+	for FCP_DIR in /proc/[0-9]*; do
+		[ -r "$FCP_DIR/comm" ] || continue
+		IFS= read -r FCP_COMM < "$FCP_DIR/comm" 2>/dev/null || continue
+		[ "$FCP_COMM" = 'oxidns' ] || continue
+		printf '%s' "${FCP_DIR##*/}"
+		return
+	done
+	printf ''
+}
+
+# Process runtime for the status view. The core's /api/metrics exposes
+# forward/cache/server counters only, so uptime, CPU and RSS of the running
+# binary come from /proc. Linux accounts clock ticks in USER_HZ (100 on most
+# targets, but read it from getconf where available); CPU is the average
+# since process start. null when the core is not running, so the view can
+# tell "idle" from "down".
+process_json() {
+	PROC_PID="$(find_core_pid)"
+	case "$PROC_PID" in
+		''|*[!0-9]*) printf 'null'; return ;;
+	esac
+	# /proc/uptime is virtualised in containers and then disagrees with the
+	# boot-relative starttime; wall clock minus /proc/stat btime does not.
+	PROC_BTIME="$(awk '/^btime / { print $2; exit }' /proc/stat 2>/dev/null)"
+	PROC_NOW="$(date +%s 2>/dev/null)"
+	# Drop "pid (comm)" first: the comm field may contain spaces, which would
+	# shift every following field.
+	PROC_STAT="$(sed 's/^[^)]*) //' "/proc/$PROC_PID/stat" 2>/dev/null)"
+	PROC_RSS="$(awk '/^VmRSS:/ { print $2; exit }' "/proc/$PROC_PID/status" 2>/dev/null)"
+	[ -n "$PROC_BTIME" ] && [ -n "$PROC_NOW" ] && [ -n "$PROC_STAT" ] && [ -n "$PROC_RSS" ] || {
+		printf 'null'
+		return
+	}
+	PROC_HZ=100
+	if command -v getconf >/dev/null 2>&1; then
+		PROC_HZ="$(getconf CLK_TCK 2>/dev/null || printf '100')"
+	fi
+	case "$PROC_HZ" in ''|*[!0-9]*) PROC_HZ=100 ;; esac
+	# With "pid (comm)" removed, field 3 (state) is $1, so utime is $12,
+	# stime $13 and starttime $20.
+	set -- $PROC_STAT
+	awk -v now="$PROC_NOW" -v btime="$PROC_BTIME" -v ut="${12:-0}" -v st="${13:-0}" -v start="${20:-0}" \
+		-v rsskb="$PROC_RSS" -v pid="$PROC_PID" -v hz="$PROC_HZ" 'BEGIN {
+		alive = now - btime - start / hz
+		if (alive < 1) alive = 1
+		printf "{\"pid\":%d,\"uptime_ms\":%.0f,\"cpu_percent\":%.2f,\"memory_mb\":%.1f}", \
+			pid, alive * 1000, (ut + st) / hz / alive * 100, rsskb / 1024
+	}' 2>/dev/null || printf 'null'
+}
+
 emit_status() {
 	load_settings
 	# S9: status must be side-effect free. Broken runtime links are repaired
@@ -1049,6 +1125,8 @@ emit_status() {
 	else
 		printf 'null'
 	fi
+	printf ',"process":'
+	process_json
 	printf '}\n'
 }
 
@@ -1465,7 +1543,21 @@ input_value() {
 			if (pos == 0) next;
 			s = substr(s, pos + length(needle));
 			sub(/^[[:space:]]*:[[:space:]]*/, "", s);
-			if (substr(s, 1, 1) != "\"") next;
+			# Numeric / boolean literals are not quoted. Fallback parsing used
+			# to skip them, so on devices without jsonfilter every numeric RPC
+			# argument (since_ms, until_ms, limit, ...) arrived empty and the
+			# recorder stats endpoints answered HTTP 400.
+			if (substr(s, 1, 1) != "\"") {
+				sub(/[,}].*$/, "", s);
+				sub(/[[:space:]]+$/, "", s);
+				if (s ~ /^-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/ || \
+				    s == "true" || s == "false" || s == "null") {
+					if (s == "null") s = "";
+					print s;
+					exit;
+				}
+				next;
+			}
 			s = substr(s, 2);
 			out = "";
 			for (i = 1; i <= length(s); i++) {
@@ -1945,6 +2037,43 @@ emit_log_lines_json() {
 	printf ']}\n'
 }
 
+# The core writes one INFO line per query. Depending on the firmware it may
+# reach syslog only when `option log_syslog 1` is set, or only land in the
+# configured `log.file` (tmpfs on the router). Read the log path from the
+# active config so Diagnostics keeps working in both cases.
+core_log_file_path() {
+	CLF_CONFIG="${CONFIG_PATH:-$DEFAULT_CONFIG_PATH}"
+	[ -r "$CLF_CONFIG" ] || return 1
+	awk '
+		/^log:[[:space:]]*$/ { in_log = 1; next }
+		in_log && /^[^[:space:]#]/ { in_log = 0 }
+		in_log && /^[[:space:]]+file:[[:space:]]*/ {
+			v = $0
+			sub(/^[[:space:]]+file:[[:space:]]*/, "", v)
+			gsub(/["\047]/, "", v)
+			sub(/[[:space:]]+#.*$/, "", v)
+			if (v != "") print v
+			exit
+		}
+	' "$CLF_CONFIG" 2>/dev/null
+}
+
+read_core_log_file() {
+	RCL_LIMIT="$1"
+	RCL_OUT="$2"
+	RCL_FILE="$(core_log_file_path 2>/dev/null || true)"
+	[ -n "$RCL_FILE" ] && [ -r "$RCL_FILE" ] || RCL_FILE="/tmp/oxidns.log"
+	[ -r "$RCL_FILE" ] || return 1
+	tail -n "$RCL_LIMIT" "$RCL_FILE" 2>/dev/null | awk '
+		BEGIN {
+			esc = sprintf("%c", 27);
+			csi = esc "\\[[0-9;?]*[ -/]*[@-~]";
+		}
+		{ gsub(csi, ""); gsub(/\r/, ""); print; }
+	' > "$RCL_OUT"
+	return 0
+}
+
 read_logread_logs() {
 	LIMIT="$1"
 	OUT_FILE="$2"
@@ -1980,17 +2109,50 @@ emit_logs_recent() {
 	case "$LIMIT" in
 		*[!0-9]*|'') LIMIT=200 ;;
 	esac
+	load_settings
 	TMP_FILE="$(mktemp "$TMP_ROOT/oxidns-logs.XXXXXX")" || {
 		json_error "mktemp_unavailable" "cannot create a temporary log file"
 		return 1
 	}
+	LOG_SOURCE="logread"
+	LOGREAD_OK=1
 	if ! read_logread_logs "$LIMIT" "$TMP_FILE"; then
-		rm -f "$TMP_FILE"
-		json_error "log_read_failed" "cannot read recent system logs"
-		return 1
+		LOGREAD_OK=0
 	fi
-	emit_log_lines_json "logread" "$TMP_FILE"
+	# With log_syslog=0 the core never reaches logread; every query still goes
+	# to log.file. Fall back to that file rather than showing an empty page.
+	if [ ! -s "$TMP_FILE" ]; then
+		if read_core_log_file "$LIMIT" "$TMP_FILE"; then
+			LOG_SOURCE="core-file"
+		elif [ "$LOGREAD_OK" -eq 0 ]; then
+			rm -f "$TMP_FILE"
+			json_error "log_read_failed" "cannot read recent system logs"
+			return 1
+		fi
+	fi
+	emit_log_lines_json "$LOG_SOURCE" "$TMP_FILE"
 	rm -f "$TMP_FILE"
+}
+
+# logs_core: read the core's own structured log ring through its authenticated
+# management API (/api/logs). On v1.7.x the core keeps one INFO line per query
+# in an in-memory ring and may not mirror it to syslog or log.file, so logread
+# and tail of log.file can both be empty while the core has full query logs.
+# Returns the raw JSON body as a string; the browser maps entries[].message to
+# the same text lines the Diagnostics view already parses.
+emit_logs_core() {
+	INPUT="$(cat)"
+	LC_LIMIT="$(input_value limit "$INPUT")"
+	case "$LC_LIMIT" in
+		''|*[!0-9]*) LC_LIMIT=200 ;;
+	esac
+	[ "$LC_LIMIT" -ge 1 ] 2>/dev/null || LC_LIMIT=200
+	[ "$LC_LIMIT" -le 2000 ] 2>/dev/null || LC_LIMIT=2000
+	metrics_core_get "/api/logs" "limit=$LC_LIMIT" || return 1
+	printf '{"ok":true,"body":'
+	json_body_file_string "$METRICS_BODY_FILE"
+	printf '}\n'
+	metrics_body_cleanup
 }
 
 read_error_detail_file() {
@@ -5283,6 +5445,133 @@ emit_core_probe() {
 	rm -f "$CPF_TMP" 2>/dev/null || true
 }
 
+
+# ── Metrics dashboard core API proxy ──────────────────────────────────────
+# Read-only proxy to the OxiDNS core API. Credentials never leave rpcd: curl
+# reads them from a 0600 file (same pattern as core_api_reload), and the raw
+# response body is streamed back as a JSON string. No Prometheus parsing on
+# the router: the browser handles text/JSON from these methods.
+metrics_core_get() {
+	MCG_PATH="$1"
+	MCG_QUERY="${2:-}"
+	MCG_URL_PATH="$MCG_PATH"
+	[ -z "$MCG_QUERY" ] || MCG_URL_PATH="$MCG_PATH?$MCG_QUERY"
+	command -v curl >/dev/null 2>&1 || { json_error "curl_missing" "curl is not installed"; return 1; }
+
+	MCG_LISTEN="$(api_listen_addr)"
+	[ -n "$MCG_LISTEN" ] || MCG_LISTEN="127.0.0.1:9199"
+	MCG_LISTEN="${MCG_LISTEN#http://}"
+	MCG_LISTEN="${MCG_LISTEN#https://}"
+	MCG_HOST="${MCG_LISTEN%/}"
+	case "$MCG_HOST" in
+		:*|0.0.0.0:*|'::'*) MCG_HOST="127.0.0.1:${MCG_HOST##*:}" ;;
+	esac
+
+	resolve_api_credentials
+	MCG_AUTH="$(mktemp "$TMP_ROOT/oxidns-metrics-auth.XXXXXX")" || {
+		json_error "temp_unavailable" "cannot create auth file"; return 1;
+	}
+	chmod 600 "$MCG_AUTH" 2>/dev/null || true
+	MCG_U="$(printf '%s' "${OXIDNS_API_USER:-}" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+	MCG_P="$(printf '%s' "${OXIDNS_API_PASS:-}" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+	printf 'user = "%s:%s"\n' "$MCG_U" "$MCG_P" > "$MCG_AUTH"
+
+	MCG_BODY="$(mktemp "$TMP_ROOT/oxidns-metrics-body.XXXXXX")" || {
+		rm -f "$MCG_AUTH"; json_error "temp_unavailable" "cannot create body file"; return 1;
+	}
+	MCG_CODE="$(curl -sS -K "$MCG_AUTH" --connect-timeout 2 --max-time 12 \
+		-o "$MCG_BODY" -w '%{http_code}' "http://$MCG_HOST$MCG_URL_PATH" 2>/dev/null || true)"
+	rm -f "$MCG_AUTH"
+	case "$MCG_CODE" in
+		200) ;;
+		401) rm -f "$MCG_BODY"; json_error "api_auth" "core API rejected credentials"; return 1 ;;
+		*)   rm -f "$MCG_BODY"; json_error "api_unavailable" "core API returned HTTP ${MCG_CODE:-none}"; return 1 ;;
+	esac
+	METRICS_BODY_FILE="$MCG_BODY"
+}
+
+metrics_body_cleanup() {
+	rm -f "$METRICS_BODY_FILE" 2>/dev/null || true
+	METRICS_BODY_FILE=""
+}
+
+# Safe query-string builder: whitelist keys, percent-encode values with a
+# strict charset. Prevents header/query injection through RPC parameters.
+metrics_query_build() {
+	MQ_OUT=""
+	MQ_FIRST=1
+	while [ "$#" -ge 2 ]; do
+		MQ_KEY="$1"; MQ_VAL="$2"; shift 2
+		[ -z "$MQ_VAL" ] && continue
+		MQ_ENC="$(printf '%s' "$MQ_VAL" | awk 'BEGIN{ORS=""} {
+			for (i=1; i<=length($0); i++) {
+				c=substr($0,i,1)
+				if (c ~ /[A-Za-z0-9._~:&-]/) printf "%s", c
+				else printf "%%%02X", c
+			}
+		}')"
+		if [ "$MQ_FIRST" = 1 ]; then MQ_OUT="$MQ_KEY=$MQ_ENC"; MQ_FIRST=0
+		else MQ_OUT="$MQ_OUT&$MQ_KEY=$MQ_ENC"; fi
+	done
+	printf '%s' "$MQ_OUT"
+}
+
+# metrics_snapshot: raw Prometheus text for the browser to parse.
+emit_metrics_snapshot() {
+	metrics_core_get "/api/metrics" "" || return 1
+	printf '{"ok":true,"text":'
+	json_body_file_string "$METRICS_BODY_FILE"
+	printf '}\n'
+	metrics_body_cleanup
+}
+
+# recorder_stats: proxy one stats endpoint with since/until bounds.
+# Enforced 24h window matches the core's own validation.
+emit_recorder_stats() {
+	INPUT="$(cat)"
+	RS_KIND="$(input_value kind "$INPUT")"
+	case "$RS_KIND" in
+		plugins|timeseries|latency|qtype|rcode|top_clients|top_qnames) ;;
+		*) json_error "invalid_query" "kind must be one of plugins, timeseries, latency, qtype, rcode, top_clients, top_qnames"; return 1 ;;
+	esac
+	RS_SINCE="$(input_value since_ms "$INPUT")"
+	RS_UNTIL="$(input_value until_ms "$INPUT")"
+	RS_QUERY="$(metrics_query_build since_ms "$RS_SINCE" until_ms "$RS_UNTIL" bucket "$(input_value bucket "$INPUT")" buckets "$(input_value buckets "$INPUT")" limit "$(input_value limit "$INPUT")")"
+	metrics_core_get "/api/plugins/recorder_main/stats/$RS_KIND" "$RS_QUERY" || return 1
+	printf '{"ok":true,"body":'
+	json_body_file_string "$METRICS_BODY_FILE"
+	printf '}\n'
+	metrics_body_cleanup
+}
+
+# recorder_records: list query records with optional filters (qname/qtype/
+# rcode/status). Returns raw JSON body string for the browser to parse.
+emit_recorder_records() {
+	INPUT="$(cat)"
+	RR_QUERY="$(metrics_query_build limit "$(input_value limit "$INPUT")" cursor "$(input_value cursor "$INPUT")" since_ms "$(input_value since_ms "$INPUT")" until_ms "$(input_value until_ms "$INPUT")" qname "$(input_value qname "$INPUT")" qname_exact "$(input_value qname_exact "$INPUT")" qtype "$(input_value qtype "$INPUT")" client_ip "$(input_value client_ip "$INPUT")" rcode "$(input_value rcode "$INPUT")" rcode_bucket "$(input_value rcode_bucket "$INPUT")" status "$(input_value status "$INPUT")")"
+	metrics_core_get "/api/plugins/recorder_main/records" "$RR_QUERY" || return 1
+	printf '{"ok":true,"body":'
+	json_body_file_string "$METRICS_BODY_FILE"
+	printf '}\n'
+	metrics_body_cleanup
+}
+
+# recorder_record_detail: single record including execution steps, used by
+# the domain list to classify each domain into its routing category.
+emit_recorder_record_detail() {
+	INPUT="$(cat)"
+	RD_ID="$(input_value id "$INPUT")"
+	case "$RD_ID" in
+		''|*[!0-9]*) json_error "invalid_query" "id must be a positive integer"; return 1 ;;
+	esac
+	metrics_core_get "/api/plugins/recorder_main/records/$RD_ID" "" || return 1
+	printf '{"ok":true,"body":'
+	json_body_file_string "$METRICS_BODY_FILE"
+	printf '}\n'
+	metrics_body_cleanup
+}
+
+
 case "${1:-}" in
 	list)
 		printf '{'
@@ -5311,6 +5600,7 @@ case "${1:-}" in
 		printf '"hijack_get":{},'
 		printf '"hijack_save":{"enabled":"boolean","port_mode":"string","port":"number"},'
 		printf '"logs_recent":{"limit":"number"},'
+		printf '"logs_core":{"limit":"number"},'
 		printf '"credentials_status":{},'
 		printf '"credentials_generate":{},'
 		printf '"credentials_set":{"username":"string","password":"string"},'
@@ -5318,7 +5608,11 @@ case "${1:-}" in
 		printf '"credentials_migrate":{"username":"string"},'
 		printf '"credentials_clear":{},'
 		printf '"upstream_probe":{"qname":"string","qtype":"string"},'
-		printf '"core_probe":{"qname":"string","qtype":"string","addr":"string","dial_addr":"string","bootstrap":"string","outbound":"string","timeout":"string","limit":"number"}'
+		printf '"core_probe":{"qname":"string","qtype":"string","addr":"string","dial_addr":"string","bootstrap":"string","outbound":"string","timeout":"string","limit":"number"},'
+		printf '"metrics_snapshot":{},'
+		printf '"recorder_stats":{"kind":"string","since_ms":"number","until_ms":"number","bucket":"string","buckets":"number","limit":"number"},'
+		printf '"recorder_records":{"limit":"number","cursor":"string","since_ms":"number","until_ms":"number","qname":"string","qtype":"string","rcode":"string","status":"string"},'
+		printf '"recorder_record_detail":{"id":"number"}'
 		printf '}\n'
 		;;
 	call)
@@ -5398,6 +5692,9 @@ case "${1:-}" in
 			logs_recent)
 				emit_logs_recent
 				;;
+			logs_core)
+				emit_logs_core
+				;;
 			credentials_status)
 				emit_credentials_status
 				;;
@@ -5421,6 +5718,18 @@ case "${1:-}" in
 				;;
 			core_probe)
 				emit_core_probe
+				;;
+			metrics_snapshot)
+				emit_metrics_snapshot
+				;;
+			recorder_stats)
+				emit_recorder_stats
+				;;
+			recorder_records)
+				emit_recorder_records
+				;;
+			recorder_record_detail)
+				emit_recorder_record_detail
 				;;
 			*)
 				json_error "unknown_method" "unknown RPC method"

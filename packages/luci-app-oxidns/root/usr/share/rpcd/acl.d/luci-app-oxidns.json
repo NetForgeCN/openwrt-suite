@@ -10,11 +10,16 @@
 					"config_read",
 					"settings_read",
 				"logs_recent",
+				"logs_core",
 				"prewarm_read",
 					"hijack_get",
 					"credentials_status",
 					"upstream_probe",
-					"core_probe"
+					"core_probe",
+					"metrics_snapshot",
+					"recorder_stats",
+					"recorder_records",
+					"recorder_record_detail"
 				]
 			}
 		},

@@ -19,7 +19,20 @@ import {
 	download_status,
 	switch_dashboard_api
 } from 'daeuniverse_management';
-import { get_honk_layout, convert_honk_layout } from 'daeuniverse_layout';
+let layout_module;
+
+function call_layout(method, mode) {
+	try {
+		if (!layout_module) {
+			let initialize = loadstring("import { get_honk_layout, convert_honk_layout } from 'daeuniverse_layout'; return { get_honk_layout, convert_honk_layout };");
+			layout_module = initialize();
+		}
+	} catch (e) {
+		return { success: false, supported: false, code: "layout_unavailable",
+			message: "Unable to load configuration layout support: " + e.message };
+	}
+	return layout_module[method](mode);
+};
 
 return {
 	"luci.daeuniverse": {
@@ -63,13 +76,15 @@ return {
 		},
 
 		get_honk_layout: {
-			call: get_honk_layout
+			call: function(req) {
+				return call_layout("get_honk_layout");
+			}
 		},
 
 		convert_honk_layout: {
 			args: { mode: "string" },
 			call: function(req) {
-				return convert_honk_layout(req.args ? req.args.mode : null);
+				return call_layout("convert_honk_layout", req.args ? req.args.mode : null);
 			}
 		},
 
@@ -99,15 +114,18 @@ return {
 		},
 
 		download_status: {
-			call: download_status
+			args: { task_id: "string" },
+			call: function(req) {
+				return download_status(req && req.args ? req.args.task_id : null);
+			}
 		},
 
 		switch_dashboard_api: {
-			args: { type: "string", defer_apply: true, core: "string" },
+			args: { type: "string", defer_apply: true, core: "string", ui_dir: "string" },
 			call: function(req) {
 				let t = req.args ? req.args.type : "none";
 				let defer_apply = !!(req.args && req.args.defer_apply);
-				return switch_dashboard_api(t, defer_apply, req.args ? req.args.core : null);
+				return switch_dashboard_api(t, defer_apply, req.args ? req.args.core : null, req.args ? req.args.ui_dir : null);
 			}
 		}
 	}

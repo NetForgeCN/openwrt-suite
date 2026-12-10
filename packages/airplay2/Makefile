@@ -7,12 +7,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=airplay2
-PKG_VERSION:=5.6.3
+PKG_VERSION:=5.8.1
 PKG_RELEASE:=1
 
 PKG_SOURCE:=shairport-sync-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/mikebrady/shairport-sync/tar.gz/$(PKG_VERSION)?
-PKG_HASH:=670f9cefdb9c2d70f7df71890e63ab0a31d08a815dd0734245d935bfd01e766e
+PKG_HASH:=244190db9b458e019da1f2211c9cfd073ce1507b628d71207f6619915faed6ac
 
 PKG_MAINTAINER:=Ted Hess <thess@kitschensync.net>, \
 		Mike Brady <mikebrady@eircom.net>
